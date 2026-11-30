@@ -21,3 +21,5 @@ nisse shipped as a copy of a private personal repo that had grown into a hub: 15
 - `CLAUDE.md` is a relative symlink to `AGENTS.md` wherever both exist. Windows clones need symlinks enabled in git; no repair script ships.
 - The wiki loop is the product and the conventions are the frame. The wiki keeps its own page model (ADR-0002).
 - Matt Pocock's engineering skills are the recommended process layer on any harness; nisse vendors none of them.
+- The glossary was renamed `CONTEXT.md` to `GLOSSARY.md` on 2026-11-30, following Matt Pocock's skills, which renamed the convention upstream: the skills now look for `GLOSSARY.md` and only that name, so the old name left them with no glossary to read, and `domain-modeling` would have created a second one at the root. The name above is the original decision, kept as recorded.
+- Amended by ADR-0003 (2026-11-30): the root layout loses `contacts/`; the contact store moved to `wiki/registry/`.

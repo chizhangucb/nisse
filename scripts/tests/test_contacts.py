@@ -1,4 +1,4 @@
-"""Tests for scripts/contacts.py, the JSONL contact store.
+"""Tests for scripts/contacts.py, the contact store in wiki/registry/.
 
 Ported from the upstream (issue #28). No network; every test runs against a
 throwaway root seeded from the fixture store, except the last class, which
@@ -22,11 +22,11 @@ FIXTURE_STORE = os.path.join(FIXTURES, "contacts_store")
 
 
 class Sandbox(unittest.TestCase):
-    """Throwaway root with the fixture JSONL store copied into contacts/."""
+    """Throwaway root with the fixture store copied into wiki/registry/."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp()
-        shutil.copytree(FIXTURE_STORE, os.path.join(self.root, "contacts"))
+        shutil.copytree(FIXTURE_STORE, os.path.join(self.root, "wiki", "registry"))
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -38,12 +38,19 @@ class Sandbox(unittest.TestCase):
             f.write(text)
         return path
 
+    def store_path(self):
+        return os.path.join(self.root, "wiki", "registry", C.CONTACTS_FILE)
+
     def add_raw(self, obj):
-        """Append one raw JSON object to contacts.jsonl, bypassing the API so a
-        malformed record (missing keys, bad status) can be tested."""
-        with open(os.path.join(self.root, "contacts", C.CONTACTS_FILE), "a",
-                  encoding="utf-8") as f:
-            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        """Splice one raw record into people.json, bypassing the API so a
+        malformed record (missing keys, bad status) can be tested. The `slug`
+        key, if given, becomes the record's key."""
+        with open(self.store_path(), encoding="utf-8") as f:
+            store = json.load(f)
+        obj = dict(obj)
+        store[obj.pop("slug", "")] = obj
+        with open(self.store_path(), "w", encoding="utf-8") as f:
+            json.dump(store, f, ensure_ascii=False, indent=2)
 
     def add_contact(self, slug, name, status="confirmed", aliases=(), wiki="",
                     affiliation="", role=""):
@@ -179,9 +186,8 @@ class TestDamagedRowsAreNeverSilentlyDropped(Sandbox):
     """Every writer rewrites the whole file, so a row the reader drops would be
     deleted from disk. Damage is a violation, and it blocks writes."""
 
-    def test_unparseable_line_is_a_violation(self):
-        with open(os.path.join(self.root, "contacts", C.CONTACTS_FILE), "a",
-                  encoding="utf-8") as f:
+    def test_unparseable_file_is_a_violation(self):
+        with open(self.store_path(), "a", encoding="utf-8") as f:
             f.write("{not json\n")
         violations, _ = C.validate(self.root)
         self.assertTrue(any("not valid JSON" in v for v in violations))
@@ -189,13 +195,16 @@ class TestDamagedRowsAreNeverSilentlyDropped(Sandbox):
     def test_slugless_row_is_a_violation(self):
         self.add_raw({"name": "No Slug", "status": "confirmed"})
         violations, _ = C.validate(self.root)
-        self.assertTrue(any("has no slug" in v for v in violations))
+        self.assertTrue(any("empty slug" in v for v in violations))
 
     def test_duplicate_slug_is_a_violation(self):
-        self.add_raw({"slug": "sam_rivera", "name": "Sam Rivera Again",
-                      "status": "confirmed", "affiliation": "", "role": "",
-                      "aliases": [], "channels": {}, "links": {}, "wiki": "",
-                      "source": "", "notes": ""})
+        # a hand edit can paste a second record under an existing key; JSON
+        # parsers keep the last one silently, so the loader must catch it
+        with open(self.store_path(), encoding="utf-8") as f:
+            text = f.read()
+        dup = '  "sam_rivera": {"name": "Sam Rivera Again", "status": "confirmed"},\n'
+        with open(self.store_path(), "w", encoding="utf-8") as f:
+            f.write(text.replace("{\n", "{\n" + dup, 1))
         violations, _ = C.validate(self.root)
         self.assertTrue(any("duplicate slug" in v for v in violations))
 
@@ -204,8 +213,7 @@ class TestDamagedRowsAreNeverSilentlyDropped(Sandbox):
         with self.assertRaises(C.ContactError):
             C.set_channel("sam_rivera", "email", "sam@example.com", self.root)
         # and the damaged row is still on disk, not silently rewritten away
-        with open(os.path.join(self.root, "contacts", C.CONTACTS_FILE),
-                  encoding="utf-8") as f:
+        with open(self.store_path(), encoding="utf-8") as f:
             self.assertIn("No Slug", f.read())
 
     def test_a_null_field_is_absent_not_the_string_none(self):
@@ -383,10 +391,44 @@ class TestShippedStore(unittest.TestCase):
         for slug, c in C.load_contacts(self.repo).items():
             self.assertEqual(C.resolve(c["name"], self.repo)["status"], "hit", slug)
 
-    def test_legacy_yaml_store_is_gone(self):
+    def test_legacy_root_store_is_gone(self):
         self.assertFalse(
-            os.path.exists(os.path.join(self.repo, "contacts", "_not_names.yml")),
-            "the YAML anti-registry was replaced by contacts/not_names.jsonl")
+            os.path.exists(os.path.join(self.repo, "contacts")),
+            "the root contacts/ store moved to wiki/registry/ (ADR-0003)")
+
+    def test_shipped_store_is_slug_sorted_two_space_json(self):
+        path = os.path.join(self.repo, "wiki", "registry", C.CONTACTS_FILE)
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        data = json.loads(text)
+        self.assertEqual(list(data), sorted(data))
+        self.assertEqual(text, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+class TestJoinAndRule7Guards(Sandbox):
+    """ADR-0003: affiliation is the person-to-org join, and the open store
+    holds identity, never facts. Both surface as warnings."""
+
+    def test_unjoined_affiliation_warns(self):
+        self.add_contact("ann_ex", "Ann Ex", affiliation="Some Startup")
+        violations, warnings = C.validate(self.root)
+        self.assertEqual(violations, [])
+        self.assertTrue(any("not an org page slug" in w for w in warnings))
+
+    def test_org_page_slug_and_sentinels_are_joined(self):
+        self.write("wiki/entities/acme_devtools.md",
+                   "---\ntype: entity\nsubtype: org\n---\n")
+        self.add_contact("ann_ex", "Ann Ex", affiliation="acme_devtools")
+        self.add_contact("bo_ex", "Bo Ex", affiliation="external")
+        _, warnings = C.validate(self.root)
+        self.assertFalse(any("not an org page slug" in w for w in warnings))
+
+    def test_rule7_keyword_in_notes_warns(self):
+        c = C.blank_contact("cy_ex", "Cy Ex", "confirmed")
+        c["notes"] = "salary talks in progress"
+        C.save_contact(c, self.root)
+        _, warnings = C.validate(self.root)
+        self.assertTrue(any("possible Rule 7 comp" in w for w in warnings))
 
 
 if __name__ == "__main__":

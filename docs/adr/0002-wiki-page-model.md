@@ -25,5 +25,6 @@ The model:
 - `wiki/AGENTS.md` is the single schema. `scripts/wiki_check.py` enforces its mechanical rules; a fixture test and a run over the shipped example pages both fail CI on any violation.
 - Metadata logs are written only through `scripts/wiki_ledger.py`.
 - `wiki/_templates/` holds a template for every page kind; the checker validates templates as pages.
-- The root `CONTEXT.md` carries the wiki terms; there is no separate wiki glossary.
+- The root `CONTEXT.md` carries the wiki terms; there is no separate wiki glossary. (Renamed `GLOSSARY.md` on 2026-11-30, see ADR-0001.)
 - Confidential routing ships with generic example lenses the owner replaces.
+- A curated `wiki/registry/` layer was added beside `metadata/` on 2026-11-30 (ADR-0003): the name-resolution stores plus the tag vocabulary and page catalog move there, hand-editable and guard-validated, while `metadata/` narrows to the machine ledgers. The page model above is unchanged.

@@ -1,6 +1,6 @@
 # About the team
 
-> Fill-in template. One row per person you work with regularly: the judgment layer on top of the machine-managed store in `contacts/`. Proper-noun resolution checks the store first (`python3 scripts/contacts.py resolve <name>`) and this table second, so keeping both current makes transcripts resolve to the right people.
+> Fill-in template. One row per person you work with regularly: the judgment layer on top of the contact store in `wiki/registry/people.json`. Proper-noun resolution checks the store first (`python3 scripts/contacts.py resolve <name>`) and this table second, so keeping both current makes transcripts resolve to the right people.
 
 **Last updated:** (date). Refresh when reality moves; if this is more than a quarter stale, say so.
 

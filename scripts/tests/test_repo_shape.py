@@ -22,9 +22,10 @@ REPO = Path(__file__).resolve().parent.parent.parent
 # Matches the ADR-0001 root layout plus the git/agent infra that carries it.
 EXPECTED_ROOT = {
     # instructions + readme
-    "AGENTS.md", "CLAUDE.md", "CONTEXT.md", "README.md", "LICENSE",
+    "AGENTS.md", "CLAUDE.md", "GLOSSARY.md", "README.md", "LICENSE",
     # content
-    "docs", "context", "wiki", "projects", "contacts", "skills", "scripts",
+    # ADR-0003 moved contacts/ into wiki/registry/, so it is not a root folder.
+    "docs", "context", "wiki", "projects", "skills", "scripts",
     # infra. The ADR-0001 root list stops at pyproject.toml; these two are
     # tooling that predates it and still has a caller, so they stay tracked:
     # .coderabbit.yaml configures PR review, .env.example documents the one
@@ -39,6 +40,10 @@ RETIRED_ROOT = {
     "spec", "operations.md",
     # a second root instructions file is retired: AGENTS.md is the one map
     "GEMINI.md", "AIOS.md",
+    # the glossary is GLOSSARY.md, the name Matt Pocock's skills look for
+    "CONTEXT.md",
+    # the contact store lives in wiki/registry/ (ADR-0003)
+    "contacts",
 }
 
 # Scripts retired with the machinery (#25) and the restructure (#26).
@@ -69,7 +74,7 @@ RETIRED_IGNORE_FRAGMENTS = ("governance/", "records/", "graphs/", "plans/")
 # "annex" was renamed to "archive"; no wiki/annex/ path may be tracked again.
 EXPECTED_WIKI = {
     "sources", "entities", "concepts", "synthesis", "archive",
-    "confidential", "raw", "metadata", "_templates",
+    "confidential", "raw", "metadata", "registry", "_templates",
 }
 RETIRED_WIKI = {"annex", "templates"}
 
@@ -85,11 +90,16 @@ EXPECTED_TEMPLATES = {
     "source-page-general.md", "source-page-meeting.md",
 }
 
-# contacts/ is the JSONL store and its readme (#28). The YAML anti-registry and
-# the per-person YAML files it replaced may not come back: two stores means two
-# answers to who a name is.
-EXPECTED_CONTACTS = {"README.md", "contacts.jsonl", "not_names.jsonl"}
-RETIRED_CONTACTS = {"_not_names.yml", "not_names.yml"}
+# wiki/registry/ is the curated, hand-editable vocabulary (ADR-0003): the
+# contact store, orgs and products, tags, and the page index. metadata/ keeps
+# only the machine ledgers. A YAML contact store may not come back: two stores
+# means two answers to who a name is.
+EXPECTED_REGISTRY = {"people.json", "not_names.jsonl", "orgs_products.md",
+                     "tags.md", "pages_index.md"}
+RETIRED_REGISTRY = {"_not_names.yml", "not_names.yml", "people.yml",
+                    "contacts.jsonl"}
+# Curated files that moved out of metadata/ and may not come back there.
+RETIRED_METADATA = {"index.md", "tag_registry.md", "name_registry.md"}
 
 # context/ is exactly five short templates, nothing else.
 EXPECTED_CONTEXT = {
@@ -159,21 +169,26 @@ class TestRepoShape(unittest.TestCase):
             strays, f"a second root instructions file is back: {sorted(strays)}")
 
 
-class TestContactsShape(unittest.TestCase):
-    def test_contacts_is_the_jsonl_store_and_nothing_else(self):
-        actual = tracked_under("contacts")
-        extra = actual - EXPECTED_CONTACTS
-        missing = EXPECTED_CONTACTS - actual
+class TestRegistryShape(unittest.TestCase):
+    def test_registry_is_exactly_the_curated_set(self):
+        actual = tracked_under("wiki/registry")
+        extra = actual - EXPECTED_REGISTRY
+        missing = EXPECTED_REGISTRY - actual
         self.assertFalse(
-            extra, f"unexpected paths under contacts/: {sorted(extra)}")
+            extra, f"unexpected paths under wiki/registry/: {sorted(extra)}")
         self.assertFalse(
-            missing, f"contact-store files missing: {sorted(missing)}")
+            missing, f"registry files missing: {sorted(missing)}")
 
-    def test_no_yaml_contact_store_reappears(self):
-        offenders = [p for p in tracked_under("contacts")
-                     if p in RETIRED_CONTACTS or p.endswith((".yml", ".yaml"))]
+    def test_no_yaml_or_jsonl_contact_store_reappears(self):
+        offenders = [p for p in tracked_under("wiki/registry")
+                     if p in RETIRED_REGISTRY or p.endswith((".yml", ".yaml"))]
         self.assertFalse(
-            offenders, f"a YAML contact store is tracked again: {sorted(offenders)}")
+            offenders, f"a retired contact store is tracked again: {sorted(offenders)}")
+
+    def test_metadata_holds_only_ledgers(self):
+        back = tracked_under("wiki/metadata") & RETIRED_METADATA
+        self.assertFalse(
+            back, f"a curated file is back in wiki/metadata/: {sorted(back)}")
 
 
 class TestGuardsShape(unittest.TestCase):
@@ -211,7 +226,11 @@ class TestContextShape(unittest.TestCase):
 
 
 # CLAUDE.md files are git symlinks to their sibling AGENTS.md: one instructions
-# file per folder, so the harness pointer can never drift.
+# file per folder, so the harness pointer can never drift. They stay even
+# though Claude Code can read AGENTS.md natively: that read is a fallback taken
+# only where no CLAUDE.md sits beside it, and a harness setting can turn it
+# off, at which point every AGENTS.md stops loading with no error. A symlink
+# duplicates no bytes and cannot diverge.
 CLAUDE_POINTERS = ["CLAUDE.md", "wiki/CLAUDE.md", "wiki/confidential/CLAUDE.md"]
 
 
@@ -268,7 +287,7 @@ class TestWikiShape(unittest.TestCase):
         # The rename is only real when no file still teaches the old word. The
         # exempt files are the ones that name it precisely to retire it: the
         # glossary's Avoid list, and the two guards asserting it stays gone.
-        allowed = {"CONTEXT.md", "scripts/tests/test_repo_shape.py",
+        allowed = {"GLOSSARY.md", "scripts/tests/test_repo_shape.py",
                    "scripts/tests/test_wiki_check.py"}
         offenders = []
         for rel in tracked_paths():

@@ -8,7 +8,7 @@ Your job is to be the owner's thought partner: help them think, decide, and ship
 
 ## Words
 
-`CONTEXT.md` is the glossary. Use its terms; it also names the words to avoid.
+`GLOSSARY.md` is the glossary. Use its terms; it also names the words to avoid.
 
 ## The map
 
@@ -18,8 +18,8 @@ Your job is to be the owner's thought partner: help them think, decide, and ship
 - `docs/confidentiality.md` what never leaves this machine, and the marker that carries it.
 - `docs/voice.md` how to write for the owner.
 - `wiki/` the knowledge layer. `wiki/AGENTS.md` is its binding schema; read it before any work inside `wiki/`.
+- `wiki/registry/` the curated vocabulary: people (the contact store), orgs and products, tags, the page index. Hand-editable; `scripts/contacts.py` writes `people.json` and `validate` guards it.
 - `projects/` one folder per workstream.
-- `contacts/` the local contact store.
 - `skills/` judgment procedures you run. The wiki loop lives here: ingest, distill, triage.
 - `scripts/` deterministic mechanics a skill or the owner calls.
 - `README.md` what this repo is.

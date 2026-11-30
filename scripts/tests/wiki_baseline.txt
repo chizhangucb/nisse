@@ -1,0 +1,7 @@
+# Accepted `wiki_check` violations over the live wiki.
+# Format: <page> | <rule>. See scripts/wiki_baseline.py for the rationale.
+#
+# This file may only SHRINK. A new pair fails the build; a pair that stops
+# violating also fails, so fixing something means deleting its line.
+#
+# The shipped example wiki is clean, so the baseline starts empty.
