@@ -41,6 +41,7 @@ class LogLineValidationTest(unittest.TestCase):
         # the wiki log is now the append-only log.jsonl; build_plan
         # stages a parsed ROW dict under this path, cmd_run appends it.
         self.log_path = os.path.join(self.root, "wiki", "metadata", "log.jsonl")
+        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
         with open(self.log_path, "w", encoding="utf-8") as fh:
             fh.write("")
 
