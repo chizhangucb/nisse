@@ -242,6 +242,19 @@ def fill_distilled(text, new_lines):
             break
     body = lines[body_start:body_end]
 
+    # `(No durable updates.)` is the honest ZERO. Appending real entries under it
+    # leaves the section claiming no yield and then listing yield, and wiki-triage
+    # reads this section to judge yield. Both directions matter: real entries
+    # arriving clear the placeholder, and a zero-yield answer is never added to a
+    # section that already lists a previous pass's yield (a source re-queued by a
+    # cleared `distilled:` hits the second case).
+    incoming_real = any(ln.startswith("- [[") for ln in new_lines)
+    existing_real = any(ln.startswith("- [[") for ln in body)
+    if incoming_real:
+        body = [ln for ln in body if ln.strip() != "- (No durable updates.)"]
+    if existing_real:
+        new_lines = [ln for ln in new_lines if ln.strip() != "- (No durable updates.)"]
+
     # Same split() artifact as insert_evidence_bullets: the section's
     # trailing blank line(s) (EOF newline, or the gap before the next
     # heading) are not content and must round-trip untouched. The template's
@@ -299,7 +312,7 @@ def mint_tag(text, section, slug, aliases, description):
             sec_idx = i
             break
     if sec_idx is None:
-        raise ValueError("no `## %s` section in tag_registry.md" % section)
+        raise ValueError("no `## %s` section in tags.md" % section)
 
     # Already present anywhere in this section's table? Skip silently (idempotent).
     end = len(lines)
@@ -358,7 +371,7 @@ def build_plan(root, package):
         writes[src_path] = text
 
     for tag in package.get("tags_to_mint", []):
-        reg_path = os.path.join(root, "wiki", "metadata", "tag_registry.md")
+        reg_path = os.path.join(root, "wiki", "registry", "tags.md")
         text = current(reg_path)
         text = mint_tag(
             text, tag["section"], tag["slug"], tag.get("aliases", ""), tag.get("description", "")

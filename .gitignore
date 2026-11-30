@@ -15,8 +15,8 @@ node_modules/
 wiki/metadata/*.jsonl.tmp
 
 # transient contact-store write files and its lock
-contacts/*.jsonl.tmp
-contacts/.contacts.lock
+wiki/registry/people.json.tmp
+wiki/registry/.contacts.lock
 
 # scratch and one-off files
 .tmp/

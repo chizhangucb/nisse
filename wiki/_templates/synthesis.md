@@ -9,7 +9,7 @@ confidential:
 ---
 
 <!-- Replace the example frontmatter values above before saving. Field options:
-     tags:         3-5 canonical slugs from wiki/metadata/tag_registry.md
+     tags:         3-5 canonical slugs from wiki/registry/tags.md
      project:      work | personal | health | life; omit on a page
                    that spans worlds
      sources:      the source slugs this argument draws on

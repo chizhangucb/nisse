@@ -41,6 +41,7 @@ class LogLineValidationTest(unittest.TestCase):
         # the wiki log is now the append-only log.jsonl; build_plan
         # stages a parsed ROW dict under this path, cmd_run appends it.
         self.log_path = os.path.join(self.root, "wiki", "metadata", "log.jsonl")
+        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
         with open(self.log_path, "w", encoding="utf-8") as fh:
             fh.write("")
 
@@ -88,6 +89,65 @@ class LogLineValidationTest(unittest.TestCase):
         pkg = minimal_package("")
         writes = da.build_plan(self.root, pkg)
         self.assertNotIn(self.log_path, writes)
+
+
+ZERO = "- (No durable updates.)"
+ENTRY = "- [[entities/acme]] | Evidence +1 | acme signed"
+PRIOR = "- [[concepts/widget]] | Evidence +3 | the widget thread"
+
+
+def distilled_body(text):
+    """The `# Distilled` section's bullet lines."""
+    lines = text.split("\n")
+    i = lines.index("# Distilled")
+    body = lines[i + 1:]
+    for j, ln in enumerate(body):
+        if ln.startswith("# "):
+            body = body[:j]
+            break
+    return [ln for ln in body if ln.startswith("- ")]
+
+
+class FillDistilledZeroYieldTest(unittest.TestCase):
+    """`(No durable updates.)` is a claim about the SECTION, not about one pass.
+
+    Ingest scaffolds the placeholder; a version of this function that only
+    appended beneath it left pages saying no yield and then listing yield.
+    wiki-triage reads the section to judge distill yield, so the
+    stale line actively misinforms it. Both directions are pinned, because
+    fixing only the first left one page still claiming nothing had landed.
+    """
+
+    def test_real_entries_clear_the_scaffolded_zero(self):
+        text = "# Summary\nx\n\n# Distilled\n\n%s\n" % ZERO
+        out = da.fill_distilled(text, [ENTRY])
+        self.assertEqual(distilled_body(out), [ENTRY])
+
+    def test_a_zero_answer_is_not_added_over_a_previous_pass_yield(self):
+        # The re-queue case: `distilled:` was cleared, this pass found nothing
+        # new, and the section already records what an earlier pass landed.
+        text = "# Summary\nx\n\n# Distilled\n\n%s\n" % PRIOR
+        out = da.fill_distilled(text, [ZERO])
+        self.assertEqual(distilled_body(out), [PRIOR])
+
+    def test_a_zero_answer_survives_when_there_is_no_yield_at_all(self):
+        # The honest zero must still be writable, or distill is pushed to pad.
+        text = "# Summary\nx\n\n# Distilled\n\n"
+        out = da.fill_distilled(text, [ZERO])
+        self.assertEqual(distilled_body(out), [ZERO])
+
+    def test_real_entries_append_under_a_previous_pass_yield(self):
+        text = "# Summary\nx\n\n# Distilled\n\n%s\n" % PRIOR
+        out = da.fill_distilled(text, [ENTRY])
+        self.assertEqual(distilled_body(out), [PRIOR, ENTRY])
+
+    def test_the_section_keeps_its_trailing_newline(self):
+        # "\n".join(splitlines()) can eat the trailing newline
+        # and merged the next heading into the last bullet.
+        text = "# Summary\nx\n\n# Distilled\n\n%s\n\n# Evidence\n" % ZERO
+        out = da.fill_distilled(text, [ENTRY])
+        self.assertIn("\n# Evidence", out)
+        self.assertNotIn("acme signed# Evidence", out)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 type: source
-tags: []                # 3-5 canonical slugs from wiki/metadata/tag_registry.md
+tags: []                # 3-5 canonical slugs from wiki/registry/tags.md
 project:                # work | personal | health | life
 created:
 ingested:

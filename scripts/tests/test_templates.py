@@ -21,7 +21,7 @@ import wiki_check as wc  # noqa: E402
 
 REPO = os.path.abspath(os.path.join(SCRIPTS, ".."))
 TEMPLATES = os.path.join(REPO, "wiki", "_templates")
-REGISTRY = os.path.join(REPO, "wiki", "metadata", "tag_registry.md")
+REGISTRY = os.path.join(REPO, "wiki", "registry", "tags.md")
 
 EXPECTED_TEMPLATES = {
     "source-page-general.md",

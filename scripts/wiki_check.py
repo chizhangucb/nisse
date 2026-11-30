@@ -32,6 +32,7 @@ constants); those names are part of the module's contract, keep them stable.
 
 import argparse
 import datetime
+import glob
 import json
 import os
 import re
@@ -719,7 +720,7 @@ def check_frontmatter(rel, data, ok, known_tags, out):
             slug = tag.lstrip("#").strip()
             if slug and slug not in known_tags:
                 out.append(Violation(rel, "tag-unregistered",
-                                     "register '%s' in metadata/tag_registry.md, or fix the slug"
+                                     "register '%s' in registry/tags.md, or fix the slug"
                                      % slug))
 
 
@@ -792,7 +793,12 @@ def check_page(rel, text, known_tags, known_pages, known_slugs, out):
         if target in known_pages:
             continue
         bare = target.split("/")[-1].lower()
-        if bare in LINK_PLACEHOLDERS or bare in known_tags:
+        # No tag exemption. `[[x]]` means a link and must resolve; a topic with
+        # no page yet is written `#x` in a Signals target slot instead. A
+        # `bare in known_tags` skip makes the two indistinguishable and hides
+        # every orphan whose name happens to be a registered tag, e.g. links
+        # left pointing at a page triage merged away.
+        if bare in LINK_PLACEHOLDERS:
             continue
         near = near_matches(target.split("/")[-1], known_slugs)
         if near and target in sig:
@@ -876,15 +882,183 @@ def all_page_addresses(wiki):
     return slugs, slugs | addresses
 
 
+def load_index_rows(wiki):
+    """Every slug registered in `registry/pages_index.md`, as `- [[slug]] ...` rows.
+
+    Returns None when the index is missing, so a missing catalog is reported
+    once rather than as one violation per page.
+    """
+    path = os.path.join(wiki, "registry", "pages_index.md")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return set(re.findall(r"^- \[\[([^\]|]+)\]\]", fh.read(), re.M))
+
+
+def check_index_registration(wiki, pages, rows, out):
+    """Schema: "Creating a page also registers it in `registry/pages_index.md`".
+
+    Without a check the catalog drifts silently, one distill pass at a time.
+    The index is the entry point for retrieval, so a page missing from it is
+    effectively unfindable even though every other tripwire passes. Scoped to
+    living pages; meeting sources live in `sources.jsonl` by design and
+    `archive/` is cold storage.
+    """
+    if rows is None:
+        out.append(Violation("registry/pages_index.md", "index-registered",
+                             "`registry/pages_index.md` is missing; every living page "
+                             "needs a row in it"))
+        return
+    for rel, _full in pages:
+        if not is_living(rel):
+            continue
+        slug = rel.split("/")[-1]
+        if slug in rows or rel in rows:
+            continue
+        out.append(Violation(rel, "index-registered",
+                             "add a `- [[%s]] | description | project` row to "
+                             "`registry/pages_index.md` (schema: creating a page "
+                             "registers it)" % slug))
+
+
+# Open knowledge layers. `sources/` is deliberately excluded: Rule 7 keeps a
+# marked source in `sources/`, and a source page's `# Distilled` yield lines
+# name every page the pass wrote, confidential ones included. That is the
+# convention, so scoping this check to sources would report the design as a
+# defect. `archive/` is cold storage; neither is a page a reader traverses for
+# knowledge.
+OPEN_KNOWLEDGE_DIRS = ("entities", "concepts", "synthesis")
+
+
+def is_open_knowledge(rel):
+    return rel.split("/")[0] in OPEN_KNOWLEDGE_DIRS
+
+
+def check_confidential_inbound(rel, text, confidential_slugs, out):
+    """Schema Rule 7: "nothing links in with content" -> `link-into-confidential`.
+
+    The usual offender is a scope note of the form "the people-specific detail
+    routes to [[some_confidential_page]]": useful to tell a reader, and still a
+    traversable path from an open page into the confidential tree. The content
+    does not move; the route to it does, and the one-directional rule is what
+    makes an open page safe to follow.
+
+    The fix is to keep the pointer and drop the link: `confidential/slug` in
+    backticks says the same thing without resolving.
+    """
+    if not is_open_knowledge(rel):
+        return
+    for target in sorted(set(WIKILINK_RE.findall(text))):
+        slug = target.split("/")[-1].strip()
+        if slug in confidential_slugs:
+            out.append(Violation(
+                rel, "link-into-confidential",
+                "`[[%s]]` points into `confidential/`; Rule 7 is one-directional, "
+                "so write it as `confidential/%s` in backticks instead" % (target, slug)))
+
+
+# A heading swallowed into the end of a line of prose. Markdown needs `# ` at
+# the start of a line, so `...foundation.# Transcript Link` renders as text and
+# silently merges two sections: every check that reads by section then sees the
+# wrong body. The usual cause is rebuilding a section with "\n".join(...), which
+# drops the trailing newline when no blank line precedes the next heading.
+# Anchored to the real section names and to end of line, because that is where
+# a swallowed heading always lands: prose that MENTIONS a heading keeps writing
+# after it, and backticked or quoted mentions are excluded by the lookbehind.
+MERGED_HEADING_RE = re.compile(
+    r"(?<=[^\s`\"'])# (?:Context|Atmosphere|Summary|Decisions|Action Items|"
+    r"Unresolved Points|Signals|Transcript Link|Distilled|Evidence|Current truth)\s*$")
+
+# `confidential/` is the one layer pages demonstrably move out of. A bare slug
+# resolves in any folder, so it survives the move; a prefixed one orphans.
+# `sources/` and `archive/` keep their prefixes: those pages never move, and
+# their links sit inside append-only Evidence citations.
+CONF_PATH_LINK_RE = re.compile(r"\[\[confidential/")
+
+
+def check_merged_heading(rel, text, out):
+    """A `# Heading` stuck to the end of a line -> `merged-heading`."""
+    for i, line in enumerate(text.split("\n"), 1):
+        if MERGED_HEADING_RE.search(line):
+            out.append(Violation(rel, "merged-heading",
+                                 "line %d has a `# Heading` joined to the text before it; "
+                                 "a heading needs its own line or the section boundary moves" % i))
+            return
+
+
+def check_confidential_path_link(rel, text, out):
+    """A folder-prefixed link into `confidential/` -> `confidential-path-link`."""
+    if CONF_PATH_LINK_RE.search(text):
+        out.append(Violation(rel, "confidential-path-link",
+                             "write `[[slug]]`, not `[[confidential/slug]]`: a bare "
+                             "slug resolves in any folder and survives the page "
+                             "moving out of `confidential/`"))
+
+
+# A second bullet appended to the end of an existing one, with no newline
+# between them. Same family as `merged-heading` and the same cause: inserting
+# into a section whose body ends in newlines, computed one position off.
+MERGED_BULLET_RE = re.compile(r"^- .*[^\s\-]- (?:\*\*\[\[|\[\[)")
+# The `[^\s\-]` matters: prose writes `-- [[page]]` as a dash before a link,
+# and a bare `\S` guard read the first hyphen as the end of a claim.
+
+
+def check_merged_bullet(rel, text, out):
+    """A second bullet glued to the end of the line before it -> `merged-bullet`."""
+    for i, line in enumerate(text.split("\n"), 1):
+        if MERGED_BULLET_RE.match(line):
+            out.append(Violation(rel, "merged-bullet",
+                                 "line %d has a second bullet joined to the end of the first; "
+                                 "a bullet needs its own line or distill reads one "
+                                 "claim, not two" % i))
+            return
+
+
+# `(No durable updates.)` is distill's honest zero-yield answer, and wiki-triage
+# reads `# Distilled` to judge yield. Ingest scaffolds the line in, and distill
+# replaces it. A page that keeps both claims no yield and lists it, and triage
+# reads the first line it finds. Exact-string and line-based on purpose: a
+# regex sweep is how files get corrupted.
+ZERO_YIELD_LINE = "- (No durable updates.)"
+
+
+def distilled_section(text):
+    """The lines of `# Distilled`, exclusive of the next `# ` heading."""
+    lines = text.split("\n")
+    try:
+        i = lines.index("# Distilled")
+    except ValueError:
+        return []
+    body = lines[i + 1:]
+    for j, line in enumerate(body):
+        if line.startswith("# "):
+            return body[:j]
+    return body
+
+
+def check_stale_zero_yield(rel, text, out):
+    """`(No durable updates.)` kept alongside real entries -> `stale-zero-yield`."""
+    body = distilled_section(text)
+    if any(ln.strip() == ZERO_YIELD_LINE for ln in body) and \
+       any(ln.startswith("- [[") for ln in body):
+        out.append(Violation(rel, "stale-zero-yield",
+                             "`# Distilled` says `(No durable updates.)` and then lists updates; "
+                             "distill replaces that line, it does not append under it"))
+
+
 def run(wiki):
     """Return (violations, files_checked, registry_found)."""
-    registry_path = os.path.join(wiki, "metadata", "tag_registry.md")
+    registry_path = os.path.join(wiki, "registry", "tags.md")
     known_tags, found = load_tag_registry(registry_path)
     if not found:
         return None, 0, False
 
     known_slugs, known_pages = all_page_addresses(wiki)
     pages = wiki_pages(wiki)
+    confidential_slugs = {
+        os.path.basename(p)[:-3]
+        for p in glob.glob(os.path.join(wiki, "confidential", "*.md"))
+    } - {"AGENTS", "CLAUDE"}
     out = []
     for rel, full in pages:
         with open(full, encoding="utf-8", errors="replace") as fh:
@@ -892,6 +1066,12 @@ def run(wiki):
         check_page(rel, text, known_tags, known_pages, known_slugs, out)
         if is_source(rel):
             check_truncation(rel, text, wiki, out)
+            check_stale_zero_yield(rel, text, out)
+        check_confidential_inbound(rel, text, confidential_slugs, out)
+        check_merged_heading(rel, text, out)
+        check_merged_bullet(rel, text, out)
+        check_confidential_path_link(rel, text, out)
+    check_index_registration(wiki, pages, load_index_rows(wiki), out)
     out.sort(key=lambda v: (v.page, v.rule, v.fix))
     return out, len(pages), True
 
@@ -911,7 +1091,7 @@ def main(argv=None):
     violations, checked, found = run(wiki)
     if not found:
         print("tag registry not found: %s"
-              % os.path.join(wiki, "metadata", "tag_registry.md"), file=sys.stderr)
+              % os.path.join(wiki, "registry", "tags.md"), file=sys.stderr)
         return 2
 
     if args.json:

@@ -31,7 +31,7 @@ Then fill in `context/` (who you are, your work, your people, your priorities, y
 
 ## The map
 
-`AGENTS.md` is what your assistant loads every session, and it names the rest: `CONTEXT.md` (the glossary), `context/`, `wiki/`, `projects/`, `contacts/`, `skills/`, `scripts/`, `docs/`.
+`AGENTS.md` is what your assistant loads every session, and it names the rest: `GLOSSARY.md` (the glossary), `context/`, `wiki/` (with `wiki/registry/`, the people, orgs, tags, and page index), `projects/`, `skills/`, `scripts/`, `docs/`.
 
 ## Privacy
 

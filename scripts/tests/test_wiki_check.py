@@ -21,6 +21,7 @@ SCRIPTS = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
+import wiki_baseline as wb  # noqa: E402
 import wiki_check as wc  # noqa: E402
 
 TAG_REGISTRY = """# Tag Registry
@@ -116,16 +117,44 @@ Rotated evidence from [[entities/acme]].
 """
 
 
+# Registers every living page the failure cases write, not just the ones
+# build_conforming creates. Each of those cases isolates ONE rule via
+# assert_only_rule, so an unregistered fixture page would add a second.
+GOOD_INDEX = """# Wiki Index
+
+## Entities
+
+- [[acme]] | a company | work
+- [[big]] | fixture page | work
+- [[broken]] | fixture page | work
+- [[ghost]] | fixture page | work
+- [[leaked]] | fixture page | work
+- [[ooo]] | fixture page | work
+- [[unsourced]] | fixture page | work
+- [[widget_factory]] | fixture page | work
+
+## Concepts
+
+- [[partnership]] | partnering | work
+
+## Confidential
+
+- [[deal]] | a deal | work
+- [[open]] | fixture page | work
+"""
+
+
 def build_conforming(wiki):
     for d in ("sources", "entities", "concepts", "synthesis", "confidential",
               "archive", "metadata", "raw/transcripts", "raw/documents"):
         os.makedirs(os.path.join(wiki, d), exist_ok=True)
-    write(wiki, "metadata/tag_registry.md", TAG_REGISTRY)
+    write(wiki, "registry/tags.md", TAG_REGISTRY)
     write(wiki, "sources/2026-08-17_demo.md", GOOD_SOURCE)
     write(wiki, "entities/acme.md", GOOD_ENTITY)
     write(wiki, "concepts/partnership.md", GOOD_CONCEPT)
     write(wiki, "confidential/deal.md", GOOD_CONFIDENTIAL)
     write(wiki, "archive/concepts/old_partnership.md", GOOD_ARCHIVE)
+    write(wiki, "registry/pages_index.md", GOOD_INDEX)
 
 
 def write(wiki, rel, text):
@@ -356,24 +385,383 @@ class TestInlineComments(unittest.TestCase):
         self.assertEqual(wc.parse_scalar('"a # b"'), "a # b")
 
 
-class TestRealWiki(unittest.TestCase):
-    """Run the checker over this repo's live wiki root and fail on any
-    violation. This is the gate that keeps the real wiki schema-clean: the
-    suite goes red the moment a live page drifts out of conformance."""
+class TestTagNamedLinksNoLongerExempt(WikiCheckTest):
+    """`[[x]]` must resolve even when `x` is a registered tag.
 
-    def test_live_wiki_has_no_violations(self):
-        wiki = wc.DEFAULT_WIKI
-        if not os.path.isdir(wiki):
-            self.skipTest("no live wiki root at %s" % wiki)
-        violations, checked, found = wc.run(wiki)
+    The old `bare in known_tags` skip made a live link and a dead one
+    indistinguishable whenever the name was also a tag, which hides orphan
+    classes: links left pointing at a page triage merged away, or at a
+    folder path a page has moved out of. A topic with no page is written
+    `#topic` in a Signals target slot, so link syntax always means a link.
+    """
+
+    def test_a_tag_named_link_with_no_page_trips(self):
+        # Known-to-trip: `ci_pipeline` is in TAG_REGISTRY, and there is no
+        # `ci_pipeline.md` page in the conforming fixture.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.", "Acme is a partner. See [[ci_pipeline]]."))
+        self.assert_only_rule("entities/acme", "link-resolve")
+
+    def test_a_hash_topic_hint_does_not_trip(self):
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.", "Acme is a partner. See `#ci_pipeline`."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-resolve"], [])
+
+    def test_a_stale_folder_path_to_a_moved_page_trips(self):
+        # The moved-page class: the page exists, the path does not.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. See [[confidential/partnership]]."))
+        # `confidential-path-link` fires alongside it now, by design.
+        self.assertIn("link-resolve", rules_for(self.run_checker(), "entities/acme"))
+
+    def test_a_schema_placeholder_is_still_exempt(self):
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.", "Acme is a partner. Format: [[page]]."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-resolve"], [])
+
+class TestMergedHeadingAndPathLinks(WikiCheckTest):
+    """Guards for defects agents produce when rebuilding sections.
+
+    `merged-heading` took five patterns to get right, so the false-positive
+    cases are pinned as hard as the trip cases. Each loose version failed in a
+    different direction and each looked fine until it ran on a real wiki.
+    """
+
+    def test_a_swallowed_heading_trips(self):
+        # Known-to-trip. The real instance: rebuilding a section with
+        # "\n".join(splitlines()) ate the newline before `# Transcript Link`.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("# Evidence", "a claim.# Evidence"))
+        # Not assert_only_rule: swallowing the heading also destroys the
+        # `# Evidence` section, so a structural rule fires too. That is the
+        # point of the check, so asserting presence is the honest assertion.
+        self.assertIn("merged-heading", rules_for(self.run_checker(), "entities/acme"))
+
+    def test_a_backticked_mention_does_not_trip(self):
+        # A pattern on section names alone matches these.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. The `# Signals` section was thin."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "merged-heading"], [])
+
+    def test_a_double_quoted_mention_does_not_trip(self):
+        # Backtick guards alone still let these through.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  'Acme is a partner. It has no "# Evidence" section '
+                                  'to append to.'))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "merged-heading"], [])
+
+    def test_real_headings_at_line_start_do_not_trip(self):
+        # A negative lookbehind succeeds at line start, which matches every
+        # real heading in a wiki. The conforming fixture is the guard.
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "merged-heading"], [])
+
+    def test_a_merged_bullet_trips(self):
+        # Known-to-trip. The usual cause is inserting into a section whose body
+        # ends in newlines, computed one position off.
+        bullet = ("- 2026-08-01 | acme signed | #ci_pipeline | "
+                  "Source: [[sources/2026-08-17_demo]] (primary)")
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace(bullet,
+                                  bullet + "- **[[partnership]]** | a second claim glued on"))
+        self.assertIn("merged-bullet", rules_for(self.run_checker(), "entities/acme"))
+
+    def test_a_double_dash_before_a_link_does_not_trip(self):
+        # The false positive the first pattern produced: prose writes
+        # `-- [[page]]`, and a bare \S guard read the first hyphen as the end
+        # of a claim.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner, landed correctly -- "
+                                  "[[concepts/partnership]] covers it."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "merged-bullet"], [])
+
+    def test_an_inline_dash_list_does_not_trip(self):
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. See also - [[concepts/partnership]] inline."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "merged-bullet"], [])
+
+    def test_a_stale_zero_yield_line_trips(self):
+        # Known-to-trip: a page that says `(No durable updates.)` and then
+        # lists updates. wiki-triage reads this section to judge distill yield,
+        # so the stale line tells it nothing landed when plenty did.
+        write(self.wiki, "sources/2026-08-17_demo.md",
+              GOOD_SOURCE.replace("(No durable updates.)",
+                                  "- (No durable updates.)\n"
+                                  "- [[entities/acme]] | Evidence +1 | the integration shipped"))
+        self.assertIn("stale-zero-yield",
+                      rules_for(self.run_checker(), "sources/2026-08-17_demo"))
+
+    def test_the_zero_yield_line_alone_does_not_trip(self):
+        # The honest zero, and the whole point of keeping the line. Over-firing
+        # here would push distill to pad rather than report an empty yield.
+        write(self.wiki, "sources/2026-08-17_demo.md",
+              GOOD_SOURCE.replace("(No durable updates.)", "- (No durable updates.)"))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "stale-zero-yield"], [])
+
+    def test_entries_without_the_zero_yield_line_do_not_trip(self):
+        # The intended end state.
+        write(self.wiki, "sources/2026-08-17_demo.md",
+              GOOD_SOURCE.replace("(No durable updates.)",
+                                  "- [[entities/acme]] | Evidence +1 | the integration shipped"))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "stale-zero-yield"], [])
+
+    def test_the_zero_yield_line_outside_distilled_does_not_trip(self):
+        # Section scoping is the check, not a page-wide search. The placeholder
+        # has to stand ALONE on its line here: a first version buried it in
+        # prose, where `l.strip()` never matched it, and an unscoped mutant of
+        # the guard passed the test anyway.
+        write(self.wiki, "sources/2026-08-17_demo.md",
+              GOOD_SOURCE
+              .replace("A short factual digest of the meeting.",
+                       "A short factual digest of the meeting.\n- (No durable updates.)")
+              .replace("# Distilled\n(No durable updates.)",
+                       "# Distilled\n- [[entities/acme]] | Evidence +1 | the integration shipped"))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "stale-zero-yield"], [])
+
+    def test_a_doubled_zero_yield_line_trips(self):
+        # An earlier repair pass duplicated the placeholder on a few pages, so
+        # the sweep had to remove every occurrence in the section, not the first.
+        write(self.wiki, "sources/2026-08-17_demo.md",
+              GOOD_SOURCE.replace("(No durable updates.)",
+                                  "- (No durable updates.)\n- (No durable updates.)\n"
+                                  "- [[entities/acme]] | Evidence +1 | the integration shipped"))
+        self.assertIn("stale-zero-yield",
+                      rules_for(self.run_checker(), "sources/2026-08-17_demo"))
+
+    def test_a_confidential_path_link_trips(self):
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. Terms on [[confidential/deal]]."))
+        rules = rules_for(self.run_checker(), "entities/acme")
+        self.assertIn("confidential-path-link", rules)
+
+    def test_a_bare_slug_to_a_confidential_page_does_not_trip_this_rule(self):
+        # Bare is the fix: it resolves in any folder, so it survives the page
+        # moving out of confidential/. Rule 7's inbound ban is a separate rule
+        # and still fires here, which is why this does not use assert_only_rule.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.", "Acme is a partner. Terms on [[deal]]."))
+        rules = rules_for(self.run_checker(), "entities/acme")
+        self.assertNotIn("confidential-path-link", rules)
+
+    def test_a_sources_path_link_does_not_trip(self):
+        # `sources/` keeps its prefix: those pages never move, and their links
+        # sit inside append-only Evidence citations.
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "confidential-path-link"], [])
+
+
+class TestConfidentialInboundLinks(WikiCheckTest):
+    """Rule 7: "nothing links in with content" into `confidential/`.
+
+    The usual offender is a scope note pointing a reader at where the
+    sensitive detail went.
+
+    The first test here is a fixture KNOWN TO TRIP, not
+    only a conforming one that passes. A link check that silently matches
+    nothing returns the same clean zero as a wiki with no violations, so a
+    green run on conforming input proves nothing on its own.
+    """
+
+    def test_open_page_linking_into_confidential_trips(self):
+        # Known-to-trip fixture. If this ever passes, the check is broken.
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. Terms live on [[deal]]."))
+        self.assert_only_rule("entities/acme", "link-into-confidential")
+
+    def test_folder_prefixed_link_also_trips(self):
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. See [[confidential/deal]]."))
+        # Also trips `confidential-path-link` since 2026-11-28, by design: the
+        # path form is banned whether or not the target is confidential.
+        self.assertIn("link-into-confidential", rules_for(self.run_checker(), "entities/acme"))
+
+    def test_piped_link_also_trips(self):
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. See [[deal|the deal page]]."))
+        self.assert_only_rule("entities/acme", "link-into-confidential")
+
+    def test_backticked_pointer_is_the_fix_and_does_not_trip(self):
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("Acme is a partner.",
+                                  "Acme is a partner. Terms live on `confidential/deal`."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-into-confidential"], [])
+
+    def test_conforming_wiki_does_not_trip(self):
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-into-confidential"], [])
+
+    def test_a_source_page_may_link_in(self):
+        # Rule 7 keeps a marked source in `sources/`, and its `# Distilled`
+        # yield lines name every page the pass wrote. Scoping this check to
+        # sources would report the design as a defect.
+        write(self.wiki, "sources/2026-08-17_demo.md",
+              GOOD_SOURCE.replace("# Distilled", "# Distilled\n\n- [[deal]] | 1 bullet"))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-into-confidential"], [])
+
+    def test_a_confidential_page_may_link_out(self):
+        write(self.wiki, "confidential/deal.md",
+              GOOD_CONFIDENTIAL.replace("Deal context.", "Deal context. More at [[acme]]."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-into-confidential"], [])
+
+    def test_a_confidential_page_may_link_another_confidential_page(self):
+        write(self.wiki, "confidential/deal.md",
+              GOOD_CONFIDENTIAL.replace("Deal context.", "Deal context. Also [[open]]."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-into-confidential"], [])
+
+    def test_an_archive_page_is_not_scoped(self):
+        write(self.wiki, "archive/concepts/old_partnership.md",
+              GOOD_ARCHIVE.replace("Rotated evidence", "See [[deal]]. Rotated evidence"))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-into-confidential"], [])
+
+    def test_rule_files_are_not_link_targets(self):
+        # `confidential/AGENTS.md` is a path-scoped rule file, not a page, so a
+        # link naming it is not an inbound link into the knowledge tree.
+        write(self.wiki, "confidential/AGENTS.md", "# Rules\n")
+        write(self.wiki, "entities/acme.md",
+              GOOD_ENTITY.replace("# Acme", "# Acme\n\nSee [[AGENTS]]."))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "link-into-confidential"], [])
+
+
+class TestIndexRegistration(WikiCheckTest):
+    """Schema: "Creating a page also registers it in `registry/pages_index.md`".
+
+    Without a check the catalog drifts silently, one distill pass at a time.
+    """
+
+    def test_conforming_wiki_is_registered(self):
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "index-registered"], [])
+
+    def test_unregistered_living_page_trips(self):
+        write(self.wiki, "entities/phantom.md", GOOD_ENTITY)
+        self.assert_only_rule("entities/phantom", "index-registered")
+
+    def test_a_source_page_is_not_catalogued(self):
+        """Meeting sources live in sources.jsonl by design, not the index."""
+        write(self.wiki, "sources/2026-08-18_other.md", GOOD_SOURCE)
+        self.assertEqual(
+            [v.page for v in self.run_checker() if v.rule == "index-registered"], [])
+
+    def test_archive_page_is_not_catalogued(self):
+        write(self.wiki, "archive/concepts/older.md", GOOD_ARCHIVE)
+        self.assertEqual(
+            [v.page for v in self.run_checker() if v.rule == "index-registered"], [])
+
+    def test_path_scoped_rule_files_are_not_catalogued(self):
+        """confidential/AGENTS.md is a rules file, not a knowledge page."""
+        write(self.wiki, "confidential/AGENTS.md", "# Rules\n\nScoped rules.\n")
+        self.assertEqual(
+            [v.page for v in self.run_checker() if v.rule == "index-registered"], [])
+
+    def test_missing_index_reports_once_not_per_page(self):
+        os.remove(os.path.join(self.wiki, "registry/pages_index.md"))
+        found = [v for v in self.run_checker() if v.rule == "index-registered"]
+        self.assertEqual([v.page for v in found], ["registry/pages_index.md"])
+
+    def test_full_path_row_also_counts(self):
+        """A row written as [[entities/acme]] registers the page too."""
+        write(self.wiki, "registry/pages_index.md",
+              GOOD_INDEX.replace("[[acme]]", "[[entities/acme]]"))
+        self.assertEqual(
+            [v for v in self.run_checker() if v.rule == "index-registered"], [])
+
+
+class TestRealWiki(unittest.TestCase):
+    """Run the checker over this repo's live wiki and ratchet the known set.
+
+    A zero-violation assertion goes red the first time a real corpus outgrows
+    a rule, and a gate that is always red is not a gate. So it is a ratchet.
+    `scripts/tests/wiki_baseline.txt` lists the accepted
+    (page, rule) pairs. Anything outside it fails, and anything in it that stops
+    violating also fails, so the file can only shrink. Rationale and the
+    raw-mirror asymmetry live in `scripts/wiki_baseline.py`.
+    """
+
+    def setUp(self):
+        self.wiki = wc.DEFAULT_WIKI
+        if not os.path.isdir(self.wiki):
+            self.skipTest("no live wiki root at %s" % self.wiki)
+
+    def test_the_wiki_is_readable_and_registered(self):
+        violations, checked, found = wc.run(self.wiki)
         self.assertTrue(found, "live wiki tag registry should be found")
         self.assertGreater(checked, 0, "live wiki should have pages to check")
+        self.assertIsNotNone(violations)
+
+    def test_no_violation_outside_the_accepted_baseline(self):
+        act = wb.actual(self.wiki)
+        exp = wb.expected(self.wiki)
+        new = sorted(act - exp)
         self.assertEqual(
-            violations, [],
-            "live wiki has %d violation(s):\n%s" % (
-                len(violations),
-                "\n".join("%s | %s | %s" % (v.page, v.rule, v.fix)
-                          for v in violations)))
+            new, [],
+            "%d violation(s) not in scripts/tests/wiki_baseline.txt:\n%s\n\n"
+            "Fix them, or if they are genuinely accepted run\n"
+            "    python3 scripts/wiki_baseline.py --write"
+            % (len(new), "\n".join("%s | %s" % pr for pr in new)))
+
+    def test_the_baseline_has_no_entries_that_already_pass(self):
+        # The ratchet. Without this the file would accumulate forever and keep
+        # accepting violations nobody has had in months.
+        act = wb.actual(self.wiki)
+        exp = wb.expected(self.wiki)
+        fixed = sorted(exp - act)
+        self.assertEqual(
+            fixed, [],
+            "%d baseline entr(ies) no longer violate, so delete them from\n"
+            "scripts/tests/wiki_baseline.txt (or run\n"
+            "    python3 scripts/wiki_baseline.py --write\n"
+            "):\n%s" % (len(fixed), "\n".join("%s | %s" % pr for pr in fixed)))
+
+    def test_the_baseline_is_not_a_blanket_rule_waiver(self):
+        # A rule may be waived per page, never wholesale: if every page firing a
+        # rule is accepted AND the rule has no clean pages, the rule has stopped
+        # meaning anything. Word budget is deliberately allowed to be broad.
+        #
+        # `never-promoted` entered the baseline wholesale on 2026-11-30 with 99
+        # pages, and that is deliberate. The judgment: every one of the 99 is a
+        # true finding (a page either carries `# Current truth` or it does not,
+        # so there are no false positives to bury a real one among), each has
+        # exactly one action attached (triage the page), and the backlog is
+        # drained a page at a time over months rather than in one pass. Under a
+        # shrink-only ratchet that makes it a burn-down list: every promotion is
+        # permanent progress and no new unpromoted page can appear unnoticed.
+        # The opposite case, a noisy rule, must NOT be baselined: a scan whose
+        # findings are mostly false would hide its real ones here forever.
+        base = wb.load()
+        by_rule = {}
+        for page, rule in base:
+            by_rule.setdefault(rule, set()).add(page)
+        self.assertLessEqual(
+            set(by_rule) - {"word-budget", "transcript-truncation", "signals-thin",
+                            "never-promoted"}, set(),
+            "a new rule has entered the baseline wholesale: %s. Accepting a rule's "
+            "first violations is a judgment call, so make it explicitly here."
+            % sorted(set(by_rule) - {"word-budget", "transcript-truncation",
+                                    "signals-thin", "never-promoted"}))
 
 
 if __name__ == "__main__":

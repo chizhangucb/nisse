@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""Local contact store: two JSONL files under `contacts/`.
+"""Local contact store: two files under `wiki/registry/` (ADR-0003).
 
 The store is the single home for who a name refers to: canonical name, ASR
 variants and misspellings as `aliases`, `confirmed` vs `best_read` status, and
 the exclusion list of ASR artifacts that must never resolve to a person.
 
-Two files, both machine-managed (never hand-edited), one record per line:
-    contacts/contacts.jsonl    one contact object per line, keyed by slug
-    contacts/not_names.jsonl   one {"line": <verbatim entry>} per artifact
+Two files, hand-editable and guarded by `validate`:
+    wiki/registry/people.json       one JSON object keyed by slug, two-space
+                                    indent, slug-sorted (per-field git diffs)
+    wiki/registry/not_names.jsonl   one {"line": <verbatim entry>} per artifact
 
-Reads and writes `contacts/` only, plus `wiki/` read-only when validating that
-a contact's `wiki:` target exists. Stdlib only. A whole-file rewrite
+The store holds identity, never facts: what a person said or did belongs on
+their entity page. `affiliation` is the person-to-org join: an org page slug
+when one exists, `external` for a deliberately pageless org, `internal` for
+the owner's own team, empty when unknown.
+
+Writes `wiki/registry/` people.json and not_names.jsonl only, plus `wiki/`
+read-only when validating `wiki:` targets and affiliations. Stdlib only. A whole-file rewrite
 (save_contact / set_channel / set_link) runs under an flock, so a second writer
 never clobbers the file.
 
 Subcommands:
     validate            schema, duplicate slugs and aliases, wiki targets exist;
+                        warns on unjoined affiliations and Rule 7 keywords;
                         exit 1 on violations
     resolve <name>      exact match (case-insensitive) on names and aliases;
                         a not-name is a hard miss; exit 1 on a miss
@@ -40,8 +47,8 @@ import sys
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-DIRNAME = "contacts"
-CONTACTS_FILE = "contacts.jsonl"
+DIRNAME = os.path.join("wiki", "registry")
+CONTACTS_FILE = "people.json"
 NOT_NAMES_FILE = "not_names.jsonl"
 LOCKFILE = ".contacts.lock"
 
@@ -111,7 +118,8 @@ def _normalize(data, slug):
             out[k] = v if isinstance(v, dict) else {}
         else:
             out[k] = _scalar(v)
-    out["_missing"] = [k for k in FIELDS if k not in data]
+    # `slug` is the on-disk key, not a stored field, so it is never "missing"
+    out["_missing"] = [k for k in FIELDS if k not in data and k != "slug"]
     return out
 
 
@@ -146,41 +154,62 @@ def _read_jsonl(path):
 
 
 def load_store(root=None):
-    """({slug: contact dict}, damage) for `contacts/contacts.jsonl`.
+    """({slug: contact dict}, damage) for `wiki/registry/people.json`.
 
-    Damage covers unreadable lines, rows with no slug, and duplicate slugs: the
-    three ways a row can exist on disk but not in the returned store.
+    The file is one JSON object keyed by slug; the slug is the key, never
+    repeated inside the record. Damage covers an unreadable file, a record that
+    is not an object, an empty key, and a duplicate key: the ways a row can
+    exist on disk but not in the returned store.
     """
-    rows, damage = _read_jsonl(contacts_file(root))
+    damage = []
+
+    def pairs(items):
+        seen = {}
+        for k, v in items:
+            if k in seen:
+                damage.append(f"{CONTACTS_FILE}: duplicate slug '{k}', "
+                              f"a later record shadows an earlier one")
+            seen[k] = v
+        return seen
+
+    try:
+        with open(contacts_file(root), encoding="utf-8") as f:
+            raw = json.load(f, object_pairs_hook=pairs)
+    except OSError:
+        return {}, []
+    except ValueError:
+        return {}, [f"{CONTACTS_FILE}: not valid JSON"]
+    if not isinstance(raw, dict):
+        return {}, [f"{CONTACTS_FILE}: top level is not a JSON object"]
     out = {}
-    for n, data in enumerate(rows, 1):
-        slug = _scalar(data.get("slug")).strip()
+    for slug, data in raw.items():
+        slug = str(slug).strip()
         if not slug:
-            damage.append(f"{CONTACTS_FILE}: row {n} has no slug")
+            damage.append(f"{CONTACTS_FILE}: a record has an empty slug key")
             continue
-        if slug in out:
-            damage.append(f"{CONTACTS_FILE}: duplicate slug '{slug}', "
-                          f"row {n} shadows an earlier row")
+        if not isinstance(data, dict):
+            damage.append(f"{CONTACTS_FILE}: record '{slug}' is not a JSON object")
             continue
         out[slug] = _normalize(data, slug)
     return out, damage
 
 
 def load_contacts(root=None):
-    """{slug: contact dict} for every row in `contacts/contacts.jsonl`. Rows the
+    """{slug: contact dict} for every record in `wiki/registry/people.json`. Rows the
     store cannot hold are reported by `load_store`, and block every write."""
     return load_store(root)[0]
 
 
 def _dump_store(store, root):
-    """Write the whole contacts.jsonl (sorted by slug). The caller MUST hold the
-    lock; the write is atomic via a temp file + os.replace."""
+    """Write the whole people.json (slug-sorted, two-space indent). The caller
+    MUST hold the lock; the write is atomic via a temp file + os.replace."""
     os.makedirs(contacts_dir(root), exist_ok=True)
     tmp = contacts_file(root) + ".tmp"
+    body = {slug: {k: store[slug][k] for k in FIELDS if k != "slug"}
+            for slug in sorted(store)}
     with open(tmp, "w", encoding="utf-8") as f:
-        for slug in sorted(store):
-            row = {k: store[slug][k] for k in FIELDS}
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        json.dump(body, f, ensure_ascii=False, indent=2)
+        f.write("\n")
     os.replace(tmp, contacts_file(root))
 
 
@@ -212,7 +241,7 @@ def _update(root, mutate):
 
 
 def save_contact(contact, root=None):
-    """Upsert one contact into the JSONL store (whole-file rewrite, flocked)."""
+    """Upsert one contact into the store (whole-file rewrite, flocked)."""
     row = {k: contact[k] for k in FIELDS}
     _update(root, lambda store: store.__setitem__(row["slug"], row))
 
@@ -281,7 +310,7 @@ def add_not_name(line, root=None):
 
 
 def load_not_names(root=None):
-    """[{line, artifacts, meaning}] from `contacts/not_names.jsonl`.
+    """[{line, artifacts, meaning}] from `wiki/registry/not_names.jsonl`.
 
     Each row stores its verbatim text as `{"line": ...}`; `artifacts` (the
     renderings that must never resolve to a person) and `meaning` (what was
@@ -351,6 +380,59 @@ def query(substring, root=None):
     return hits
 
 
+# Rule 7 keyword classes. The store is open (ADR-0003), so it holds identity
+# only: a fact that would route a wiki bullet to `confidential/` does not
+# belong in a row. Hits are warnings, not violations, because a role or a
+# disambiguator can legitimately contain one of these words. Extend with your
+# own lenses.
+RULE7_PATTERNS = (
+    ("immigration", r"(?i:\bvisas?\b|immigration status|green card|work permit)"),
+    ("comp", r"(?i:\bsalary\b|compensation|equity grant|vesting|severance)"),
+    ("personnel", r"(?i:\bfired\b|laid off|underperform|performance case|let go)"),
+    ("health", r"(?i:diagnos|surgery|medication|\bcancer\b)"),
+)
+AFFILIATION_SENTINELS = ("external", "internal")
+
+
+def affiliation_gaps(root=None, store=None):
+    """[(slug, affiliation)] for rows whose `affiliation` is neither empty, a
+    sentinel, nor the slug of an existing org or product page (ADR-0003). A
+    warning, not a violation: a real org with no page yet keeps its plain name
+    until someone creates the page or marks it `external`."""
+    import glob
+    base = root or REPO
+    pages = set()
+    for f in glob.glob(os.path.join(base, "wiki", "entities", "*.md")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        if re.search(r"^subtype: *(org|product)", text, re.M):
+            pages.add(os.path.basename(f)[:-3])
+    store = load_contacts(root) if store is None else store
+    out = []
+    for slug, c in sorted(store.items()):
+        a = (c.get("affiliation") or "").strip()
+        if a and a not in AFFILIATION_SENTINELS and a not in pages:
+            out.append((slug, a))
+    return out
+
+
+def rule7_hits(store):
+    """[(slug, lens, matched text)] for free-text fields that look like Rule 7
+    material. `affiliation` is a controlled slug, not free text, so it is not
+    scanned."""
+    out = []
+    for slug, c in sorted(store.items()):
+        blob = " | ".join(str(c.get(k, "")) for k in ("role", "source", "notes"))
+        for lens, pat in RULE7_PATTERNS:
+            m = re.search(pat, blob)
+            if m:
+                out.append((slug, lens, m.group(0)))
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # validate
 # --------------------------------------------------------------------------- #
@@ -360,8 +442,16 @@ def validate(root=None):
     violations, warnings = [], []
     d = contacts_dir(root)
     if not os.path.isdir(d):
-        return ["contacts/ does not exist"], []
+        return [f"{DIRNAME}/ does not exist"], []
     store, damage = load_store(root)
+    for slug, aff in affiliation_gaps(root, store):
+        warnings.append(f"{DIRNAME}/{CONTACTS_FILE}:{slug}: affiliation "
+                        f"'{aff[:40]}' is not an org page slug, `external`, or "
+                        f"`internal`; create the page or mark it (ADR-0003)")
+    for slug, lens, hit in rule7_hits(store):
+        warnings.append(f"{DIRNAME}/{CONTACTS_FILE}:{slug}: possible Rule 7 "
+                        f"{lens} material ('{hit}'); the store holds identity, "
+                        f"not facts")
     # Rows on disk the store cannot hold: unreadable, slugless, or a duplicate
     # slug shadowing an earlier row. Violations, not warnings, because the next
     # write refuses while any of them stands (see `_update`).
@@ -524,19 +614,19 @@ def cmd_add(args):
     except ContactError as e:
         print(f"refusing: {e}")
         return 1
-    print(f"wrote contact '{args.slug}' to contacts/{CONTACTS_FILE}")
+    print(f"wrote contact '{args.slug}' to {DIRNAME}/{CONTACTS_FILE}")
     return 0
 
 
 def cmd_add_alias(args):
     add_alias(args.slug, args.alias, args.root)
-    print(f"contacts/{CONTACTS_FILE}: {args.slug} alias + {args.alias}")
+    print(f"{DIRNAME}/{CONTACTS_FILE}: {args.slug} alias + {args.alias}")
     return 0
 
 
 def cmd_add_not_name(args):
     add_not_name(args.line, args.root)
-    print(f"contacts/{NOT_NAMES_FILE} + {args.line}")
+    print(f"{DIRNAME}/{NOT_NAMES_FILE} + {args.line}")
     return 0
 
 
@@ -569,14 +659,14 @@ def set_link(slug, label, url, root=None):
 
 def cmd_set_channel(args):
     set_channel(args.slug, args.channel, args.value, args.root)
-    print(f"contacts/{CONTACTS_FILE}: {args.slug} channel {args.channel} = "
+    print(f"{DIRNAME}/{CONTACTS_FILE}: {args.slug} channel {args.channel} = "
           f"{args.value}")
     return 0
 
 
 def cmd_set_link(args):
     set_link(args.slug, args.label, args.url, args.root)
-    print(f"contacts/{CONTACTS_FILE}: {args.slug} link {args.label} = {args.url}")
+    print(f"{DIRNAME}/{CONTACTS_FILE}: {args.slug} link {args.label} = {args.url}")
     return 0
 
 

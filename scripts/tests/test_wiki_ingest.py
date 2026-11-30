@@ -660,6 +660,546 @@ class PipelineTests(unittest.TestCase):
         with open(page, encoding="utf-8") as f:
             self.assertEqual(f.read(), "existing page")
 
+class LandedMeetingTitles(unittest.TestCase):
+    """A meeting landed under an overridden series slug stays recognized."""
+
+    def _hub(self, rows):
+        hub = tempfile.mkdtemp()
+        d = os.path.join(hub, "wiki", "metadata")
+        os.makedirs(d)
+        with open(os.path.join(d, "sources.jsonl"), "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        self.addCleanup(shutil.rmtree, hub)
+        return hub
+
+    def test_reads_both_row_shapes(self):
+        hub = self._hub([
+            {"month": "2026-11", "slug": "2026-11-25_catch_up",
+             "raw": "[[2026-11-25_catch_up]] | meeting 2026-11-25, KK <> Sam | work "
+                    "| verbatim | TODO annotation (wiki-ingest judgment half)"},
+            {"month": "2026-11", "slug": "2026-11-20_dana_sam_sync",
+             "raw": "meeting 2026-11-20, Dana - Sam | work | LEDGER: silent capture"},
+        ])
+        got = wi.landed_meeting_titles(hub)
+        self.assertEqual(got[("2026-11-25", "KK <> Sam")], "2026-11-25_catch_up")
+        self.assertEqual(got[("2026-11-20", "Dana - Sam")], "2026-11-20_dana_sam_sync")
+
+    def test_override_is_not_a_second_ingest(self):
+        hub = self._hub([
+            {"month": "2026-11", "slug": "2026-11-25_catch_up",
+             "raw": "[[2026-11-25_catch_up]] | meeting 2026-11-25, KK <> Sam | work "
+                    "| verbatim | TODO annotation"},
+        ])
+        titles = wi.landed_meeting_titles(hub)
+        # resolve_series_slug derives kk_sam from this title, never catch_up
+        self.assertEqual(wi.slugify("KK <> Sam"), "kk_sam")
+        self.assertEqual(titles.get(("2026-11-25", "KK <> Sam")), "2026-11-25_catch_up")
+
+
+class PipeInProviderTitle(unittest.TestCase):
+    """A provider title containing " | " must still key the clobber guard.
+
+    Examples: "Zoom | Sam/Marc/Chris", "Partner Sync | Monthly", "Panel Prep
+    | Spring Summit". The
+    title regex used to stop at the first pipe, so the stored key was a prefix
+    that could never match the provider's real title. Two failures followed:
+    the guard went blind, so such a meeting could land twice under two slugs;
+    and two same-day meetings sharing the text before their first pipe
+    collapsed onto one key, so the guard could refuse the second falsely.
+    """
+
+    def _hub(self, rows):
+        hub = tempfile.mkdtemp()
+        d = os.path.join(hub, "wiki", "metadata")
+        os.makedirs(d)
+        with open(os.path.join(d, "sources.jsonl"), "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        self.addCleanup(shutil.rmtree, hub)
+        return hub
+
+    def test_interior_pipe_is_part_of_the_title(self):
+        hub = self._hub([
+            {"month": "2026-11", "slug": "2026-11-18_partner_bi_weekly_sync",
+             "raw": "[[2026-11-18_partner_bi_weekly_sync]] | meeting "
+                    "2026-11-18, Zoom | Sam/Marc/Chris | work | verbatim "
+                    "| TODO annotation (wiki-ingest judgment half)"},
+        ])
+        titles = wi.landed_meeting_titles(hub)
+        self.assertEqual(titles.get(("2026-11-18", "Zoom | Sam/Marc/Chris")),
+                         "2026-11-18_partner_bi_weekly_sync")
+        # and the truncated prefix must NOT be a key, or the guard fires falsely
+        self.assertNotIn(("2026-11-18", "Zoom"), titles)
+
+    def test_two_titles_sharing_a_prefix_stay_distinct(self):
+        hub = self._hub([
+            {"month": "2026-09", "slug": "2026-09-22_a",
+             "raw": "[[2026-09-22_a]] | meeting 2026-09-22, Sync | Alpha | work "
+                    "| verbatim | TODO annotation"},
+            {"month": "2026-09", "slug": "2026-09-22_b",
+             "raw": "[[2026-09-22_b]] | meeting 2026-09-22, Sync | Beta | work "
+                    "| verbatim | TODO annotation"},
+        ])
+        titles = wi.landed_meeting_titles(hub)
+        self.assertEqual(titles.get(("2026-09-22", "Sync | Alpha")), "2026-09-22_a")
+        self.assertEqual(titles.get(("2026-09-22", "Sync | Beta")), "2026-09-22_b")
+
+    def test_a_plain_title_still_reads(self):
+        hub = self._hub([
+            {"month": "2026-09", "slug": "2026-09-15_decacorn_weekly",
+             "raw": "[[2026-09-15_decacorn_weekly]] | meeting 2026-09-15, "
+                    "Project DecaCorn Weekly | work | verbatim | TODO annotation"},
+        ])
+        titles = wi.landed_meeting_titles(hub)
+        self.assertEqual(titles.get(("2026-09-15", "Project DecaCorn Weekly")),
+                         "2026-09-15_decacorn_weekly")
+
+
+class SeriesAliases(unittest.TestCase):
+    """A consolidated series: the Sam/Priya 1:1s collapse into one survivor.
+    SERIES_ALIASES ships empty, so each test installs the example map."""
+
+    def setUp(self):
+        self._saved = wi.SERIES_ALIASES
+        wi.SERIES_ALIASES = {"sam_priya_daily": "sam_priya",
+                             "sam_priya_weekly": "sam_priya"}
+
+    def tearDown(self):
+        wi.SERIES_ALIASES = self._saved
+
+    def test_canonical_series_maps_retired_names(self):
+        self.assertEqual(wi.canonical_series("sam_priya_daily"), "sam_priya")
+        self.assertEqual(wi.canonical_series("sam_priya_weekly"), "sam_priya")
+
+    def test_canonical_series_passes_through_everything_else(self):
+        for slug in ("decacorn_weekly", "sam_priya", "daily_sync", "catch_up"):
+            self.assertEqual(wi.canonical_series(slug), slug)
+
+    def test_retired_title_lands_in_the_surviving_series(self):
+        m = wi.NormalizedMeeting("fireflies", "A", "Sam Priya Weekly", "2026-12-01", 30,
+                                 [], ["X"],
+                                 [("X", 0, "hi")], "", {})
+        slug, reason = wi.resolve_series_slug(m, {"sam_priya_weekly": 32}, [])
+        self.assertEqual(slug, "sam_priya")
+        self.assertIsNone(reason)
+
+    def test_roster_matching_both_retired_names_is_no_longer_ambiguous(self):
+        roster = frozenset({"Sam Rivera", "Priya Patel"})
+        m = wi.NormalizedMeeting("fireflies", "A", "gac-zajw-gmd", "2026-12-01", 30,
+                                 [], ["Sam Rivera", "Priya Patel"],
+                                 [("Sam Rivera", 0, "hi")], "", {})
+        prior = [("sam_priya_daily", roster), ("sam_priya_weekly", roster)]
+        counts = {"sam_priya_daily": 3, "sam_priya_weekly": 32}
+        slug, reason = wi.resolve_series_slug(m, counts, prior)
+        self.assertEqual(slug, "sam_priya")
+        self.assertIsNone(reason, "both retired names collapse to one survivor")
+
+    def test_a_real_ambiguity_still_flags(self):
+        roster = frozenset({"Sam Rivera", "Priya Patel"})
+        m = wi.NormalizedMeeting("fireflies", "A", "zzz-code", "2026-12-01", 30,
+                                 [], ["Sam Rivera", "Priya Patel"],
+                                 [("Sam Rivera", 0, "hi")], "", {})
+        prior = [("demo_flow", roster), ("sam_priya_weekly", roster)]
+        counts = {"demo_flow": 4, "sam_priya_weekly": 32}
+        slug, reason = wi.resolve_series_slug(m, counts, prior)
+        self.assertIsNotNone(reason, "demo_flow is a genuinely different series")
+
+
+class DiarizedWinsDedupe(unittest.TestCase):
+    """The owner's call: the named capture is the merge base even when
+    another capture holds more sentences."""
+
+    @staticmethod
+    def _cap(pid, speakers, n, fred=False):
+        return wi.NormalizedMeeting(
+            "fireflies", pid, "daily sync", "2026-11-17", 56, [], speakers,
+            [(speakers[0], float(i), "hi") for i in range(n)], "",
+            {"fred_joined": fred})
+
+    def test_is_diarized(self):
+        self.assertFalse(wi.is_diarized(self._cap("A", ["Speaker 1", "Speaker 2"], 2)))
+        self.assertFalse(wi.is_diarized(self._cap("B", ["unassigned"], 1)))
+        self.assertTrue(wi.is_diarized(self._cap("C", ["Sam Rivera"], 1)))
+        self.assertTrue(wi.is_diarized(self._cap("D", ["Speaker 1", "Sam Rivera"], 2)))
+
+    def test_named_capture_wins_over_a_fuller_undiarized_one(self):
+        # the real 2026-11-17 daily sync shape: 893 undiarized vs 787 named
+        undiarized = self._cap("U", ["Speaker 1", "Speaker 2"], 60)
+        named = self._cap("N", ["Sam Rivera", "Priya Patel"], 40)
+        kept, _flags = wi.dedupe_captures([undiarized, named], strict=False)
+        self.assertEqual([m.provider_id for m in kept], ["N"])
+
+    def test_sentence_count_still_decides_between_two_named_captures(self):
+        small = self._cap("S", ["Sam Rivera"], 10)
+        big = self._cap("B", ["Sam Rivera", "Priya Patel"], 50)
+        kept, _flags = wi.dedupe_captures([small, big], strict=False)
+        self.assertEqual([m.provider_id for m in kept], ["B"])
+
+    def test_fred_joined_still_breaks_a_tie(self):
+        plain = self._cap("P", ["Sam Rivera"], 20, fred=False)
+        fred = self._cap("F", ["Sam Rivera"], 20, fred=True)
+        kept, _flags = wi.dedupe_captures([plain, fred], strict=False)
+        self.assertEqual([m.provider_id for m in kept], ["F"])
+
+    def test_all_undiarized_falls_back_to_sentence_count(self):
+        a = self._cap("A", ["Speaker 1"], 10)
+        b = self._cap("B", ["Speaker 1", "Speaker 2"], 30)
+        kept, _flags = wi.dedupe_captures([a, b], strict=False)
+        self.assertEqual([m.provider_id for m in kept], ["B"])
+
+
+class CrossTitleDuplicates(unittest.TestCase):
+    """One recording captured under two titles (a human title vs a raw meeting
+    code like qmx-amyy-iwe) is flagged, not
+    silently landed twice. Two Fireflies bots ASR the same audio differently,
+    so detection keys on n-gram timing under a constant offset."""
+
+    LINES = [
+        "so the build server is basically what runs every test on each commit",
+        "and some of the runners will have two cores reserved for the slow suite",
+        "the scripts clean and validate the logs and then cut them into pieces",
+        "the most useful signal is the retry data from the flaky test dashboard",
+        "we borrow capacity from the other team's pool to cover that spike",
+        "whenever you hit the queue threshold it automatically scales across",
+        "i do have a hard stop in about four minutes so let us wrap this up now",
+        "ideally we ship the new release next quarter once the pipeline works",
+        "the frame counts do not really need to be shown to the user at all here",
+        "she is also the co-author of the deploy tooling and she will be leaving",
+    ]
+
+    def _cap(self, pid, title, lines, offset=0.0, step=60.0):
+        sents = [("Speaker 1", offset + k * step, t) for k, t in enumerate(lines)]
+        return wi.NormalizedMeeting("fireflies", pid, title, "2026-11-14", 120,
+                                    [], ["Speaker 1"], sents, "", {})
+
+    def test_flags_one_recording_under_two_titles(self):
+        a = self._cap("A", "Orbit", self.LINES)
+        b = self._cap("B", "qmx-amyy-iwe", self.LINES, offset=557.0)
+        flags = wi.cross_title_duplicates([a, b])
+        self.assertEqual(len(flags), 1)
+        self.assertIn("cross-title duplicate NEEDS-JUDGMENT", flags[0]["reason"])
+        self.assertIn("one recording under two", flags[0]["reason"])
+
+    def test_reports_the_recovered_offset(self):
+        a = self._cap("A", "Orbit", self.LINES)
+        b = self._cap("B", "qmx-amyy-iwe", self.LINES, offset=557.0)
+        verdict, agreeing, span, offset = wi.same_recording(a, b)
+        self.assertTrue(verdict)
+        self.assertAlmostEqual(offset, -557.0, delta=OFFSET_TOL)
+        self.assertGreaterEqual(agreeing, wi.MIN_AGREEING_NGRAMS)
+
+    def test_same_title_is_left_to_dedupe_captures(self):
+        a = self._cap("A", "Orbit", self.LINES)
+        b = self._cap("B", "orbit", self.LINES, offset=557.0)
+        self.assertEqual(wi.cross_title_duplicates([a, b]), [])
+
+    def test_unrelated_same_day_meetings_are_not_flagged(self):
+        a = self._cap("A", "Orbit", self.LINES)
+        b = self._cap("B", "daily sync", [
+            "we need to assemble the camera cables before the arm will run at all",
+            "the bambu printer is around two or three thousand dollars i believe",
+            "my hand is a bit clumsy so it might take an hour to put together",
+            "i am planning to get a three d printer for us later on once we are set",
+        ])
+        self.assertEqual(wi.cross_title_duplicates([a, b]), [])
+
+    def test_a_few_stock_phrases_cannot_carry_a_false_positive(self):
+        stock = ["that makes a lot of sense to me", "yeah i think that is right"]
+        a = self._cap("A", "one", stock + ["an entirely different first topic here"])
+        b = self._cap("B", "two", stock + ["a completely unrelated second topic here"])
+        verdict, agreeing, _span, _off = wi.same_recording(a, b)
+        self.assertFalse(verdict)
+        self.assertLess(agreeing, wi.MIN_AGREEING_NGRAMS)
+
+    def test_agreement_must_span_real_time_not_one_cluster(self):
+        # plenty of agreeing n-grams, but all inside 30 seconds
+        a = self._cap("A", "one", self.LINES, step=3.0)
+        b = self._cap("B", "two", self.LINES, offset=100.0, step=3.0)
+        verdict, agreeing, span, _off = wi.same_recording(a, b)
+        self.assertGreaterEqual(agreeing, wi.MIN_AGREEING_NGRAMS)
+        self.assertLess(span, wi.MIN_AGREEING_SPAN_S)
+        self.assertFalse(verdict)
+
+    def test_different_days_are_never_compared(self):
+        a = self._cap("A", "Orbit", self.LINES)
+        b = self._cap("B", "qmx-amyy-iwe", self.LINES, offset=557.0)
+        b.date = "2026-11-15"
+        self.assertEqual(wi.cross_title_duplicates([a, b]), [])
+
+    def test_untimed_sentences_are_skipped(self):
+        m = wi.NormalizedMeeting("fireflies", "A", "x", "2026-11-14", 10, [],
+                                 ["Speaker 1"],
+                                 [("Speaker 1", None, self.LINES[0])], "", {})
+        self.assertEqual(wi.ngram_times(m), {})
+
+
+OFFSET_TOL = wi.OFFSET_BUCKET_S
+
+
+class SpeakerRosterDedupe(unittest.TestCase):
+    """Fireflies repeats names in its speakers array; the roster must not."""
+
+    def test_provider_duplicates_are_collapsed_in_order(self):
+        row = {"id": "A", "title": "Product Cycle Automation daily",
+               "dateString": "2026-11-17T00:00:00.000Z",
+               "speakers": [{"name": "Priya Patel"}, {"name": "Priya Patel"},
+                            {"name": "Jordan Doe"}]}
+        m = wi.normalize_fireflies(row, [])
+        self.assertEqual(m.speakers, ["Priya Patel", "Jordan Doe"])
+
+    def test_distinct_rosters_are_untouched(self):
+        row = {"id": "A", "title": "t", "dateString": "2026-11-17T00:00:00.000Z",
+               "speakers": [{"name": "Sam Rivera"}, {"name": "Alex Kim"}]}
+        self.assertEqual(wi.normalize_fireflies(row, []).speakers,
+                         ["Sam Rivera", "Alex Kim"])
+
+    def test_nameless_entries_are_dropped(self):
+        row = {"id": "A", "title": "t", "dateString": "2026-11-17T00:00:00.000Z",
+               "speakers": [{"name": "Sam Rivera"}, {}, {"name": None}]}
+        self.assertEqual(wi.normalize_fireflies(row, []).speakers, ["Sam Rivera"])
+
+    def test_fallback_from_sentences_still_dedupes(self):
+        row = {"id": "A", "title": "t", "dateString": "2026-11-17T00:00:00.000Z"}
+        sents = [{"speaker_name": "Sam Rivera", "start_time": 0.0, "text": "hi"},
+                 {"speaker_name": "Sam Rivera", "start_time": 1.0, "text": "again"},
+                 {"speaker_name": "Alex Kim", "start_time": 2.0, "text": "yes"}]
+        self.assertEqual(wi.normalize_fireflies(row, sents).speakers,
+                         ["Sam Rivera", "Alex Kim"])
+
+
+class AnonymousRostersAreNotEvidence(unittest.TestCase):
+    """An undiarized capture has no roster evidence, so the roster path must
+    not fire. Before this, `[Speaker 1, Speaker 2]` matched every other
+    undiarized page and flagged a 4-way ambiguity on noise."""
+
+    @staticmethod
+    def _m(speakers, title="zzz-code"):
+        return wi.NormalizedMeeting("fireflies", "A", title, "2026-10-29", 30, [],
+                                    list(speakers),
+                                    [(speakers[0], 0.0, "hi")], "", {})
+
+    def test_named_roster_drops_anonymous_labels(self):
+        self.assertEqual(wi.named_roster(["Speaker 1", "Speaker 2"]), frozenset())
+        self.assertEqual(wi.named_roster(["unassigned", "Unknown"]), frozenset())
+        self.assertEqual(wi.named_roster(["Speaker 1", "Sam Rivera"]),
+                         frozenset({"Sam Rivera"}))
+        self.assertEqual(wi.named_roster(None), frozenset())
+
+    def test_undiarized_capture_no_longer_matches_four_series(self):
+        anon = frozenset({"Speaker 1", "Speaker 2"})
+        prior = [("lee_dana", anon), ("catch_up", anon),
+                 ("daily_sync", anon), ("mei_sam", anon)]
+        counts = {"lee_dana": 4, "catch_up": 9, "daily_sync": 3, "mei_sam": 2}
+        slug, reason = wi.resolve_series_slug(self._m(["Speaker 1", "Speaker 2"]),
+                                             counts, prior)
+        self.assertEqual(slug, "zzz_code")
+        self.assertIsNone(reason, "an anonymous roster must not produce a match")
+
+    def test_a_real_named_roster_still_resolves(self):
+        roster = frozenset({"Sam Rivera", "Priya Patel"})
+        prior = [("sam_priya", roster)]
+        slug, reason = wi.resolve_series_slug(
+            self._m(["Sam Rivera", "Priya Patel"]), {"sam_priya": 32}, prior)
+        self.assertEqual(slug, "sam_priya")
+        self.assertIsNone(reason)
+
+    def test_a_named_capture_does_not_match_an_anonymous_prior_page(self):
+        prior = [("catch_up", frozenset({"Speaker 1", "Speaker 2"}))]
+        slug, reason = wi.resolve_series_slug(
+            self._m(["Sam Rivera", "Lee Park"]), {"catch_up": 9}, prior)
+        self.assertEqual(slug, "zzz_code")
+        self.assertIsNone(reason)
+
+    def test_a_real_ambiguity_between_named_series_still_flags(self):
+        roster = frozenset({"Sam Rivera", "Priya Patel"})
+        prior = [("demo_flow", roster), ("some_other", roster)]
+        slug, reason = wi.resolve_series_slug(
+            self._m(["Sam Rivera", "Priya Patel"]),
+            {"demo_flow": 4, "some_other": 3}, prior)
+        self.assertIsNotNone(reason)
+
+
+class DedupeCoverageOffsetTests(unittest.TestCase):
+    """A duplicate capture's clock is offset from the winner's.
+
+    Two Fireflies bots join one call seconds or minutes apart, so the same
+    utterance carries different timestamps in each capture. Comparing raw
+    timestamps against the winner's coverage mis-reads speech the winner
+    already holds as sitting outside it, which would fold duplicate content
+    into an immutable raw/ mirror. Worked case: a real pair, a
+    109.5s offset, winner carries at 02:12 what the loser stamps 00:24.
+    """
+
+    def _cap(self, pid, speakers, sentences, dur=45):
+        return wi.NormalizedMeeting(
+            source="fireflies", provider_id=pid,
+            title="Weekly GTM & Partnership Meeting", date="2026-10-22",
+            duration_min=dur, attendees=[], speakers=speakers,
+            sentences=sentences, provider_link="", extra_metadata={})
+
+    def _shared_text(self, i):
+        # Distinct 5-gram-rich lines so same_recording can vote an offset.
+        return (f"so the partnership pipeline item number {i} is the one we "
+                f"should prioritise before the quarter closes properly")
+
+    def test_offset_duplicate_is_not_reported_as_outside(self):
+        OFF = 109.5
+        win = self._cap("WIN", ["Sam Rivera", "Dana Shore"],
+                        [("Sam Rivera", 81.0 + OFF * 0 + i * 30.0, self._shared_text(i))
+                         for i in range(20)])
+        # Same speech, every timestamp 109.5s EARLIER than the winner's.
+        lose = self._cap("LOSE", ["Speaker 1", "Speaker 2"],
+                         [("Speaker 1", (81.0 + i * 30.0) - OFF, self._shared_text(i))
+                          for i in range(20)])
+        kept, flags = wi.dedupe_captures([win, lose], strict=True)
+        self.assertEqual([m.provider_id for m in kept], ["WIN"])
+        self.assertEqual(flags, [],
+                         "offset duplicate must not raise NEEDS-JUDGMENT")
+        self.assertIn("LOSE",
+                      kept[0].extra_metadata.get("excluded_captures", []))
+
+    def test_genuine_outside_content_still_flags(self):
+        win = self._cap("WIN", ["Sam Rivera", "Dana Shore"],
+                        [("Sam Rivera", 600.0 + i * 30.0, self._shared_text(i))
+                         for i in range(20)])
+        lose = list(self._cap("LOSE", ["Speaker 1"],
+                    [("Speaker 1", 600.0 + i * 30.0, self._shared_text(i))
+                     for i in range(20)]).sentences)
+        # A real tail the winner never recorded, far past any plausible offset.
+        lose.append(("Speaker 1", 4000.0,
+                     "one last thing before we drop, the renewal date moved to "
+                     "the following month so please update the tracker today"))
+        loser = self._cap("LOSE", ["Speaker 1"], lose)
+        _kept, flags = wi.dedupe_captures([win, loser], strict=True)
+        self.assertTrue(any("NEEDS-JUDGMENT" in f["reason"] for f in flags),
+                        "genuinely uncovered turns must still flag")
+
+
+class MandarinSameRecordingTests(unittest.TestCase):
+    """same_recording must work on Mandarin, which has no word spaces.
+
+    Whitespace tokens in Chinese are whole CLAUSES ("好，我们开聊吧。" -> 2 tokens),
+    so a 5-token gram spans several clauses and two ASR passes over one audio
+    stream never render it identically. Word grams therefore score ZERO on
+    Mandarin and the detector went blind to every Mandarin duplicate. A real
+    pair scored 0 agreeing word grams and over a thousand agreeing character
+    grams.
+    """
+
+    def _cap(self, pid, sentences):
+        return wi.NormalizedMeeting(
+            source="fireflies", provider_id=pid, title="catch up",
+            date="2026-10-15", duration_min=70, attendees=[],
+            speakers=["Sam Rivera", "Mei Lin"], sentences=sentences,
+            provider_link="", extra_metadata={})
+
+    # Two renderings of one Mandarin stream: same speech, ASR differs in
+    # punctuation and a few characters, exactly as two bots would transcribe it.
+    A = ["我们现在先把这个合约的事情过一遍然后再聊后面的安排",
+         "对这个事情我觉得应该先跟对方确认一下时间表再决定",
+         "然后关于那个预算的部分我这边还需要再核对一下数字"]
+    B = ["我们现在先把这个合约的事情过一遍，然后再聊后面的安排。",
+         "对，这个事情我觉得应该先跟对方确认一下时间表，再决定。",
+         "然后关于那个预算的部分，我这边还需要再核对一下数字。"]
+
+    def test_mandarin_duplicate_is_detected(self):
+        a = self._cap("A", [("Sam Rivera", 60.0 + i * 200.0, t)
+                            for i, t in enumerate(self.A)])
+        b = self._cap("B", [("Sam Rivera", i * 200.0, t)
+                            for i, t in enumerate(self.B)])
+        verdict, agreeing, span, offset = wi.same_recording(a, b)
+        self.assertGreater(agreeing, 0,
+                           "character grams must agree across ASR variants")
+        self.assertAlmostEqual(offset, 60.0, delta=wi.OFFSET_BUCKET_S)
+        self.assertGreaterEqual(span, 0.0)
+
+    def test_word_grams_alone_would_have_missed_it(self):
+        """Pin the reason the fix was needed, so nobody 'simplifies' it away."""
+        a = self._cap("A", [("Sam Rivera", 60.0 + i * 200.0, t)
+                            for i, t in enumerate(self.A)])
+        b = self._cap("B", [("Sam Rivera", i * 200.0, t)
+                            for i, t in enumerate(self.B)])
+        word_only_a = {g for g in wi.ngram_times(a) if g.startswith("w:")}
+        word_only_b = {g for g in wi.ngram_times(b) if g.startswith("w:")}
+        self.assertEqual(word_only_a & word_only_b, set(),
+                         "word grams are expected to find nothing in Mandarin")
+        char_a = {g for g in wi.ngram_times(a) if g.startswith("c:")}
+        char_b = {g for g in wi.ngram_times(b) if g.startswith("c:")}
+        self.assertTrue(char_a & char_b)
+
+    def test_distinct_mandarin_meetings_do_not_align(self):
+        a = self._cap("A", [("Sam Rivera", i * 200.0, t)
+                            for i, t in enumerate(self.A)])
+        other = ["今天主要想聊一下招聘的进度以及下个季度的目标设定",
+                 "我觉得这个方向还需要再看看市场的反馈才能下结论",
+                 "好那就先这样我们下周再找时间详细聊一下这个计划"]
+        b = self._cap("B", [("Sam Rivera", i * 200.0, t)
+                            for i, t in enumerate(other)])
+        verdict, agreeing, _span, _off = wi.same_recording(a, b)
+        self.assertFalse(verdict)
+        self.assertLess(agreeing, wi.MIN_AGREEING_NGRAMS)
+
+
+class TitleCollisionTests(unittest.TestCase):
+    """Two different meetings can share a generic title on one day.
+
+    Grouping is by (source, date, slugified title), so "Sync up" twice in a day
+    put two separate calls in one group and the shorter was discarded as a
+    duplicate: a raw capture with no page, which Rule 4 forbids. Worked case:
+    a Chris/Sam pair, both titled "Sync up", sharing zero speech.
+    """
+
+    def _cap(self, pid, sentences, title="Sync up"):
+        return wi.NormalizedMeeting(
+            source="fireflies", provider_id=pid, title=title,
+            date="2026-10-12", duration_min=24, attendees=[],
+            speakers=["Chris Vale", "Sam Rivera"], sentences=sentences,
+            provider_link="", extra_metadata={})
+
+    def test_same_title_different_speech_keeps_both(self):
+        a = self._cap("A", [("Chris Vale", 10.0 + i * 60.0,
+                             f"let us walk through the contract item {i} now")
+                            for i in range(12)])
+        b = self._cap("B", [("Sam Rivera", 5.0 + i * 60.0,
+                             f"separately I want to raise the hiring plan {i}")
+                            for i in range(12)])
+        kept, flags = wi.dedupe_captures([a, b], strict=True)
+        self.assertEqual({m.provider_id for m in kept}, {"A", "B"},
+                         "a title collision must not drop a meeting")
+        self.assertTrue(any("TITLE COLLISION" in f["reason"] for f in flags))
+
+    def test_real_duplicate_still_collapses(self):
+        shared = [f"let us walk through the contract item {i} now"
+                  for i in range(12)]
+        a = self._cap("A", [("Chris Vale", 10.0 + i * 60.0, t)
+                            for i, t in enumerate(shared)])
+        b = self._cap("B", [("Chris Vale", i * 60.0, t)
+                            for i, t in enumerate(shared)])
+        kept, flags = wi.dedupe_captures([a, b], strict=True)
+        self.assertEqual(len(kept), 1, "a true duplicate must still collapse")
+        self.assertFalse(any("TITLE COLLISION" in f["reason"] for f in flags))
+
+
+class TitleCollisionEvidenceTests(unittest.TestCase):
+    """Zero agreeing grams is only distinctness evidence if grams EXIST.
+
+    A capture too short to produce any n-gram (a one-line fragment) scores zero
+    agreeing grams for want of evidence, not because its speech differs. Reading
+    that as "different meeting" would promote every fragment into its own page.
+    """
+
+    def test_fragment_capture_is_not_promoted_to_its_own_meeting(self):
+        a = wi.NormalizedMeeting("fireflies", "A", "Weekly", "2026-10-13", 35,
+                                 [], ["Sam Rivera"], [("Sam Rivera", 0.0, "one")],
+                                 "", {})
+        b = wi.NormalizedMeeting("fireflies", "B", "Weekly", "2026-10-13", 35,
+                                 [], ["Sam Rivera"], [("Sam Rivera", 0.0, "two")],
+                                 "", {})
+        kept, flags = wi.dedupe_captures([a, b], strict=True)
+        self.assertEqual(len(kept), 1,
+                         "a gramless fragment must not become its own meeting")
+        self.assertFalse(any("TITLE COLLISION" in f["reason"] for f in flags))
 
 if __name__ == "__main__":
     unittest.main()
