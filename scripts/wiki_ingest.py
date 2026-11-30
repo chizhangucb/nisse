@@ -218,7 +218,12 @@ def normalize_fireflies(row, sentences=None):
         name = (a or {}).get("displayName") or (a or {}).get("email")
         if name:
             attendees.append(name)
-    speakers = [s.get("name") for s in (row.get("speakers") or []) if s.get("name")]
+    # Fireflies can repeat names in its `speakers` array, which then reaches the
+    # raw header's `- Speakers:` line and the scaffold's `participants:`,
+    # inflating the roster. Order-preserving dedupe, the same shape the
+    # no-speakers fallback below already uses.
+    speakers = list(dict.fromkeys(
+        s.get("name") for s in (row.get("speakers") or []) if s.get("name")))
     sents = [(s.get("speaker_name"), s.get("start_time"), s.get("text"))
              for s in (sentences or [])]
     if not speakers:
@@ -307,11 +312,38 @@ def _coverage(meeting):
     return (min(stamps), max(stamps))
 
 
+_ANON_SPEAKER = re.compile(r"^(speaker\s*\d+|unassigned|unknown)$", re.I)
+
+
+def is_diarized(meeting):
+    """True when the capture carries at least one real speaker name.
+
+    Fireflies often yields two captures of one meeting where the fuller one is
+    undiarized (`Speaker 1`, `Speaker 2`) and the shorter one has the roster's
+    real names."""
+    return any(not _ANON_SPEAKER.match((s or "").strip())
+               for s in meeting.speakers)
+
+
+def _dedupe_key(meeting):
+    """Winner ordering for duplicate captures, best first.
+
+    Diarization outranks sentence count: the capture with real speaker names
+    is the base even when another holds more sentences,
+    because distill mines attributed turns and an undiarized body turns every
+    attribution into content-inference. Sentence count, then the fred_joined
+    tiebreak, decide it from there."""
+    return (1 if is_diarized(meeting) else 0,
+            meeting.sentence_count,
+            1 if meeting.extra_metadata.get("fred_joined") else 0)
+
+
 def dedupe_captures(meetings, strict=True):
     """Collapse duplicate captures of one meeting, within a source.
 
     The same meeting is often captured under several attendee accounts. Winner:
-    most sentences; tiebreak the capture whose metadata shows fred_joined.
+    the diarized capture first (see `_dedupe_key`), then most sentences, then the
+    capture whose metadata shows fred_joined.
     Before a loser is discarded its timestamps are checked against the winner's
     coverage; anything outside means the loser holds content the winner does
     not, which is a judgment call, not a drop.
@@ -332,21 +364,62 @@ def _dedupe_within_source(meetings, strict=True):
             kept.append(group[0])
             continue
         if not strict:
-            group = sorted(group, key=lambda m: m.sentence_count, reverse=True)
+            group = sorted(group, key=_dedupe_key, reverse=True)
             kept.append(group[0])
             continue
-        group = sorted(group,
-                       key=lambda m: (m.sentence_count,
-                                      1 if m.extra_metadata.get("fred_joined") else 0),
-                       reverse=True)
+        group = sorted(group, key=_dedupe_key, reverse=True)
         winner, losers = group[0], group[1:]
         win_cov = _coverage(winner)
+
+        # Grouping is by (source, date, slugified title), so a GENERIC title
+        # collides: two separate calls both titled "Sync up" on one day land in
+        # one group, and the shorter used to be silently dropped, leaving a raw
+        # capture with no page at all (Rule 4). same_recording can tell a real
+        # duplicate from a title collision, so a capture that is NOT the same
+        # recording is kept as its own meeting and flagged for a distinct slug.
+        # Fail closed: keeping both costs a judgment call, dropping one loses a
+        # meeting.
+        distinct = []
+        for loser in list(losers):
+            if _coverage(loser) is None or win_cov is None:
+                continue          # no timestamps to compare, fall through
+            # Zero agreeing grams only means "different meeting" when both
+            # captures actually PRODUCED grams. A capture too short to yield any
+            # (a one-line fragment) scores zero for lack of evidence, so it
+            # falls through to the coverage path instead.
+            gw, gl = ngram_times(winner), ngram_times(loser)
+            if not gw or not gl:
+                continue
+            aligned, agreeing, _span, _off = same_recording(winner, loser)
+            if not aligned and agreeing == 0:
+                distinct.append(loser)
+        for loser in distinct:
+            losers.remove(loser)
+            kept.append(loser)
+            flags.append({"id": loser.provider_id,
+                          "reason": f"TITLE COLLISION ({key[1]} {winner.title}): "
+                                    f"shares a title with {winner.provider_id} "
+                                    f"but shares NO speech with it, so it is a "
+                                    f"different meeting and was kept separately; "
+                                    f"it needs its own slug"})
+
         for loser in losers:
             outside = []
             if win_cov is not None:
                 lo, hi = win_cov
+                # Two bots on one call start at DIFFERENT wall-clock moments, so
+                # the captures' clocks are offset. Comparing the loser's raw
+                # timestamps against the winner's coverage would mis-read content
+                # the winner already holds as "outside" it, and folding it would
+                # duplicate that speech into an immutable mirror. So align first,
+                # and only then ask what falls outside.
+                aligned, _n, _span, off = same_recording(winner, loser)
+                shift = off if aligned else 0.0
+                slack = OFFSET_BUCKET_S if aligned else 0.0
                 outside = [s for s in loser.sentences
-                           if s[1] is not None and (s[1] < lo or s[1] > hi)]
+                           if s[1] is not None
+                           and (s[1] + shift < lo - slack
+                                or s[1] + shift > hi + slack)]
             if outside or win_cov is None:
                 reason = ("loser capture holds turns outside the winner's time "
                           "coverage" if outside else
@@ -363,11 +436,158 @@ def _dedupe_within_source(meetings, strict=True):
     return kept, flags
 
 
+# Same-recording detection. Two Fireflies bots on one call produce DIFFERENT
+# ASR of the same audio, so comparing whole sentences barely works (a real pair
+# can share as little as 12% of its sentences). What does survive is
+# n-gram timing: if the same 5-grams appear in both captures at a CONSTANT
+# clock offset, they are the same recording. Measured separation on the known
+# pairs is 3000+ agreeing n-grams versus 3 to 5 for unrelated meetings.
+NGRAM = 5
+OFFSET_BUCKET_S = 10.0
+MIN_AGREEING_NGRAMS = 8
+MIN_AGREEING_SPAN_S = 300.0
+_WORD_KEEP = re.compile(r"[^a-z0-9\u4e00-\u9fff ]")
+
+
+# Mandarin has no spaces, so whitespace tokens are whole CLAUSES: "好，我们开聊吧。"
+# yields just ["好", "我们开聊吧"]. A 5-gram of those spans several clauses, and two
+# independent ASR passes over one audio stream never render that identically, so
+# word grams score ZERO on Mandarin and same_recording went blind to every
+# Mandarin duplicate. CJK therefore gets CHARACTER grams, which survive ASR
+# divergence the same way word grams do for English. Longer window because a
+# single character carries far less information than a word.
+CJK_NGRAM = 10
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def ngram_times(meeting, n=NGRAM, cjk_n=CJK_NGRAM):
+    """{n-gram: earliest start time} for one capture, lowercased and stripped.
+
+    Emits word grams (prefix "w:") for space-delimited text and character grams
+    (prefix "c:") for CJK runs, so a mixed-language capture contributes both and
+    the two families can never collide in the shared-gram count."""
+    out = {}
+    for _speaker, start, text in meeting.sentences:
+        if start is None:
+            continue
+        lowered = (text or "").lower()
+        words = _WORD_KEEP.sub(" ", lowered).split()
+        for i in range(len(words) - n + 1):
+            gram = "w:" + " ".join(words[i:i + n])
+            if gram not in out:
+                out[gram] = float(start)
+        chars = "".join(_CJK.findall(lowered))
+        for i in range(len(chars) - cjk_n + 1):
+            gram = "c:" + chars[i:i + cjk_n]
+            if gram not in out:
+                out[gram] = float(start)
+    return out
+
+
+def same_recording(a, b):
+    """Do two captures align under ONE constant clock offset?
+
+    Returns (verdict, agreeing, span_seconds, offset_seconds). Shared n-grams
+    vote for the offset that would align them; the winning offset has to carry
+    enough distinct n-grams spread over enough of the recording, so a handful
+    of stock phrases ("that makes sense") can never carry a false positive."""
+    ta, tb = ngram_times(a), ngram_times(b)
+    shared = set(ta) & set(tb)
+    if not shared:
+        return False, 0, 0.0, 0.0
+    buckets = {}
+    for gram in shared:
+        key = round((ta[gram] - tb[gram]) / OFFSET_BUCKET_S)
+        buckets.setdefault(key, []).append(gram)
+    best = max(buckets.values(), key=len)
+    times = [ta[g] for g in best]
+    span = (max(times) - min(times)) if len(times) > 1 else 0.0
+    offset = sum(ta[g] - tb[g] for g in best) / len(best)
+    verdict = len(best) >= MIN_AGREEING_NGRAMS and span >= MIN_AGREEING_SPAN_S
+    return verdict, len(best), span, offset
+
+
+def cross_title_duplicates(meetings):
+    """Flag same-day captures of ONE recording that carry DIFFERENT titles.
+
+    `dedupe_captures` keys on the slugified title, so two captures of one
+    meeting never land in the same group when Fireflies titles them
+    differently, which it does whenever one attendee's bot gets the human title
+    and another gets the raw meeting code. Nothing downstream then notices, and
+    both become full source pages for one meeting, so distill mines the same
+    evidence twice.
+
+    Flag only, never an automatic drop: which capture to keep, and whether to
+    merge the other's extra turns, is the same judgment call `dedupe_captures`
+    escalates for a within-title conflict, and retiring a landed page needs
+    the owner's explicit yes.
+    """
+    flags = []
+    by_day = {}
+    for m in meetings:
+        by_day.setdefault((m.source, m.date), []).append(m)
+    for key in sorted(by_day):
+        group = by_day[key]
+        if len(group) < 2:
+            continue
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                if slugify(a.title) == slugify(b.title):
+                    continue          # dedupe_captures already owns this pair
+                verdict, agreeing, span, offset = same_recording(a, b)
+                if verdict:
+                    flags.append({
+                        "id": b.provider_id,
+                        "reason": (f"cross-title duplicate NEEDS-JUDGMENT "
+                                   f"({a.date}): {agreeing} n-grams align at a "
+                                   f"constant {offset:+.0f}s offset across "
+                                   f"{span / 60:.0f}min, so {a.title!r} and "
+                                   f"{b.title!r} are one recording under two "
+                                   f"titles; kept {a.provider_id}, also "
+                                   f"captured {b.provider_id}"),
+                    })
+    return flags
+
+
 # --------------------------------------------------------------------------- #
 # Series slug
 # --------------------------------------------------------------------------- #
 
 _INDEX_SLUG = re.compile(r"^-\s+(?:\[\[)?(\d{4}-\d{2}-\d{2})_([a-z0-9_]+)")
+
+
+# Both row shapes carry the provider title after "meeting <date>, ":
+#   "[[slug]] | meeting 2026-01-05, Weekly sync | work | verbatim | ..."
+#   "meeting 2026-01-12, Sam - Priya | work | LEDGER: ..."
+# The title must be read up to the PROJECT field, not up to the first pipe: a
+# provider title can contain " | " itself ("Zoom | Sam/Priya", "Partner Sync |
+# Monthly"). A non-greedy stop at the first pipe captured "Zoom", so the key
+# never matched the provider's real title and the clobber guard went blind to
+# those meetings. Requiring the project token after the title makes the engine
+# backtrack over interior pipes and stop in the right place. Keep the token
+# list in step with KNOWN_PROJECTS in scripts/wiki_check.py.
+_INDEX_TITLE = re.compile(
+    r"meeting (\d{4}-\d{2}-\d{2}), (.+?) \| (?:work|personal|health|life)\b")
+
+
+def landed_meeting_titles(root=REPO):
+    """{(date, provider title): landed slug} for every meeting in sources.jsonl.
+
+    The slug guard alone misses a meeting landed under a slug the resolver does
+    not derive from its title. The owner overriding a series slug does exactly
+    that: "Sam <> Priya" landed as the `catch_up` series while
+    resolve_series_slug keeps deriving `sam_priya`, so --diff-only would report
+    it absent on every later run and a future pass would re-ingest it as a
+    second page for one meeting. The provider title is the key that survives
+    the override, so it is checked alongside the slug.
+    """
+    out = {}
+    for row in wiki_ledger.read_wiki_sources(root):
+        m = _INDEX_TITLE.search(row.get("raw") or "")
+        if m:
+            out[(m.group(1), m.group(2).strip())] = (row.get("slug") or "").strip()
+    return out
 
 
 def read_index_slugs(root=REPO):
@@ -438,6 +658,32 @@ def read_prior_pages(sources_dir=SOURCES_DIR):
     return out
 
 
+# Series the owner has consolidated: every key resolves to its value, so a
+# title that used to land in a retired series lands in the surviving one and a
+# roster that matches several retired names is no longer ambiguous between
+# them. Historical filenames are left alone: `raw/` is immutable (Rule 1) and
+# sources.jsonl is append-only, so this map only steers NEW ingests. Example:
+#   {"sam_priya_daily": "sam_priya", "sam_priya_weekly": "sam_priya"}
+SERIES_ALIASES = {}
+
+
+def canonical_series(slug):
+    """The surviving series slug for `slug` (itself when nothing retired it)."""
+    return SERIES_ALIASES.get(slug, slug)
+
+
+def named_roster(names):
+    """The roster with anonymous provider labels dropped.
+
+    `Speaker 1` / `Speaker 2` carry no identity, so a roster made only of them
+    is equal to every other undiarized capture's roster and means nothing.
+    Comparing those makes the series resolver fire on noise, and it gets worse
+    over time, since every undiarized page landed adds another false matcher.
+    """
+    return frozenset(n for n in (names or ())
+                     if n and not _ANON_SPEAKER.match(n.strip()))
+
+
 def resolve_series_slug(meeting, series_counts, prior_pages):
     """Mechanical series slug, or a NEEDS-JUDGMENT reason when it is ambiguous.
 
@@ -445,8 +691,8 @@ def resolve_series_slug(meeting, series_counts, prior_pages):
     already a known series, then a single series shared by prior pages with the
     identical attendee set, then the slugified title as the default.
     """
-    default = slugify(meeting.title)
-    if series_counts.get(default):
+    default = canonical_series(slugify(meeting.title))
+    if series_counts.get(default) or default in SERIES_ALIASES.values():
         return default, None
 
     # Same letters, different word split: hiring_stand_up is hiring_standup.
@@ -460,8 +706,8 @@ def resolve_series_slug(meeting, series_counts, prior_pages):
     # is gtm_partnership_weekly, "David - the owner" is david_owner_sync. Match when one
     # token set contains the other and the smaller one carries real signal.
     words = set(default.split("_"))
-    contained = {slug for slug, count in series_counts.items()
-                 if count >= 2 and slug != default
+    contained = {canonical_series(slug) for slug, count in series_counts.items()
+                 if count >= 2 and canonical_series(slug) != default
                  and _token_subset(set(slug.split("_")), words)}
     if len(contained) == 1:
         return sorted(contained)[0], None
@@ -469,10 +715,13 @@ def resolve_series_slug(meeting, series_counts, prior_pages):
         return default, ("series slug ambiguous: title matches established series "
                          + ", ".join(sorted(contained)))
 
-    roster = frozenset(meeting.speakers) or frozenset(meeting.attendees)
+    # Anonymous labels are not evidence of who was in the room, so a capture
+    # with no real names never reaches the roster path at all.
+    roster = named_roster(meeting.speakers) or named_roster(meeting.attendees)
     if roster:
-        candidates = {slug for slug, people in prior_pages
-                      if people and people == roster and series_counts.get(slug, 0) >= 2}
+        candidates = {canonical_series(slug) for slug, people in prior_pages
+                      if named_roster(people) == roster
+                      and series_counts.get(slug, 0) >= 2}
         if len(candidates) == 1:
             return sorted(candidates)[0], None
         if len(candidates) > 1:
@@ -783,6 +1032,15 @@ def land_meeting(meeting, ctx):
         rec["notes"].append("reprocess: re-ingesting a garble ledger line "
                             "(replaces the index line on success)")
 
+    landed_as = ctx.get("landed_titles", {}).get((meeting.date, meeting.title))
+    if landed_as and landed_as != slug and not reprocessing:
+        rec["status"] = "SKIPPED"
+        rec["slug"] = landed_as
+        rec["notes"].append(f"already ingested as {landed_as}; the resolver derives "
+                            f"{slug} from the title, so this is a slug override, "
+                            "not a new meeting")
+        return rec
+
     if meeting.extra_metadata.get("dedupe_conflict"):
         rec["status"] = "FLAGGED"
         rec["notes"].append("NEEDS-JUDGMENT: duplicate capture holds turns the kept "
@@ -932,6 +1190,7 @@ def build_context(args, run_checks, retranscribe=None):
     reprocess_eligible = reprocess_eligible_slugs(candidates, SOURCES_DIR) if reprocess else set()
     return {
         "index_slugs": index_slugs,
+        "landed_titles": landed_meeting_titles(REPO),
         "series_counts": series_counts,
         "reprocess": reprocess,
         "reprocess_eligible": reprocess_eligible,
@@ -1005,15 +1264,21 @@ def main(argv=None):
     acquired = collect(args)
     meetings, dedupe_flags = dedupe_captures(acquired.meetings, strict=not args.diff_only)
     flags = acquired.flags + dedupe_flags
+    if not args.diff_only:        # listing modes fetch no sentences to compare
+        flags += cross_title_duplicates(meetings)
 
     if args.diff_only:
         index_slugs, series_counts, candidates = read_index_slugs(REPO)
+        landed_titles = landed_meeting_titles(REPO)
         prior = read_prior_pages(SOURCES_DIR)
         eligible = reprocess_eligible_slugs(candidates, SOURCES_DIR) if args.reprocess else set()
         missing = []
         for m in meetings:
             body, reason = resolve_series_slug(m, series_counts, prior)
             slug = f"{m.date}_{body}"
+            landed_as = landed_titles.get((m.date, m.title))
+            if landed_as and landed_as != slug:
+                continue          # landed under an overridden series slug
             if slug not in index_slugs:
                 missing.append({"slug": slug, "date": m.date, "title": m.title,
                                 "source": m.source, "provider_id": m.provider_id,
